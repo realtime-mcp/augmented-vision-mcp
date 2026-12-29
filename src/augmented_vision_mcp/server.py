@@ -16,7 +16,7 @@ import os
 import secrets
 import sys
 import threading
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server.fastmcp import FastMCP
@@ -54,6 +54,22 @@ logging.basicConfig(
 logger = logging.getLogger("augmented_vision_mcp")
 
 mcp = FastMCP("augmented-vision-mcp")
+
+VisionLayerLiteral = Literal[
+    "biometrics",
+    "lip_reading",
+    "object_counter",
+    "screen_copilot",
+    "visual_watcher",
+]
+OptionalVisionLayerLiteral = Literal[
+    "",
+    "biometrics",
+    "lip_reading",
+    "object_counter",
+    "screen_copilot",
+    "visual_watcher",
+]
 
 VideoStreamUri = Annotated[
     str,
@@ -95,18 +111,58 @@ def _derive_ypipe_stream_endpoints(stream_url: str) -> dict[str, str] | None:
 
 _feeds_lock = threading.Lock()
 _feeds: dict[str, VisionFeedSession] = {}
+_writer_epoch_counter = 0
 _vector_store = FaceVectorStore()
 
 
-def _get_feed(feed_id: str | None = None) -> VisionFeedSession | None:
+def _normalize_stream_key(stream_url: str) -> str:
+    cleaned = (stream_url or "").strip().split("?")[0]
+    marker = "/v1/chat/streams/conversations/"
+    idx = cleaned.find(marker)
+    if idx >= 0:
+        parts = cleaned[idx:].strip("/").split("/")
+        if len(parts) >= 6:
+            return f"{parts[4]}::{parts[5]}"
+    return cleaned
+
+
+def _get_feed(feed_id: str | None = None, stream_url: str | None = None) -> VisionFeedSession | None:
     with _feeds_lock:
         if feed_id and feed_id.strip():
             s = _feeds.get(feed_id.strip())
-            return s if (s is not None and not s.stop_event.is_set()) else None
+            if s is not None and not s.stop_event.is_set():
+                return s
+        if stream_url and stream_url.strip():
+            key = _normalize_stream_key(stream_url)
+            for s in reversed(list(_feeds.values())):
+                if not s.stop_event.is_set() and _normalize_stream_key(s.stream_url) == key:
+                    return s
         for s in reversed(list(_feeds.values())):
             if not s.stop_event.is_set():
                 return s
     return None
+
+
+def _build_vision_session_response(session: VisionFeedSession, hub: Any) -> dict[str, Any]:
+    out_ep = hub.endpoints(session.feed_id) if hub else None
+    resp: dict[str, Any] = {
+        "feedId": session.feed_id,
+        "monitorId": session.feed_id,
+        "label": session.label,
+        "mode": "vision_pipeline",
+        "status": "streaming",
+        "activeLayers": session.active_layer_names(),
+        "streamSource": session.stream_url,
+        "appletHints": session.applet_hints(hub),
+    }
+    if out_ep is not None:
+        resp["outboundStream"] = out_ep
+    if session.endpoints is not None:
+        resp["liveOverlayStreamUri"] = session.endpoints["liveOverlayStreamUri"]
+        resp["liveTelemetrySseUri"] = session.endpoints["liveTelemetrySseUri"]
+        resp["stopStreamUri"] = session.endpoints["stopStreamUri"]
+        resp["mimeType"] = "multipart/x-mixed-replace"
+    return resp
 
 
 def _open_video_feed_impl(
@@ -116,24 +172,9 @@ def _open_video_feed_impl(
     layers: list[str] | None = None,
     layer_configs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    feed_id = f"feed_{secrets.token_hex(8)}"
-    stop_evt = threading.Event()
+    global _writer_epoch_counter
     hub = get_telemetry_stream_hub()
-    local_viewer = None
     effective_url = (stream_url or "").strip()
-    endpoints = _derive_ypipe_stream_endpoints(effective_url)
-
-    if not effective_url and get_stream_viewer_mode() == "web":
-        local_viewer = LocalWebStreamRelay(
-            stop_event=stop_evt,
-            mode_label="vision_pipeline",
-            outbound_stream_endpoints=hub.endpoints(feed_id) if hub else None,
-        )
-        endpoints = local_viewer.endpoints()
-        effective_url = endpoints["rawStreamUrl"]
-
-    if not effective_url:
-        return {"status": "error", "error": "stream_url is required when STREAM_VIEWER_MODE is not 'web'."}
 
     resolved_layers: list[str] = []
     if layers:
@@ -149,6 +190,48 @@ def _open_video_feed_impl(
     if not resolved_layers:
         resolved_layers = ["biometrics"]
 
+    cfgs = layer_configs or {}
+
+    # Exclusive single-writer: upgrade existing session on same stream_url instead of spawning a competing worker
+    if effective_url:
+        norm_key = _normalize_stream_key(effective_url)
+        with _feeds_lock:
+            existing = next(
+                (
+                    s
+                    for s in reversed(list(_feeds.values()))
+                    if not s.stop_event.is_set() and _normalize_stream_key(s.stream_url) == norm_key
+                ),
+                None,
+            )
+        if existing is not None:
+            for lname in resolved_layers:
+                existing.add_layer(lname, cfgs.get(lname))
+            if label and label.strip():
+                existing.label = label.strip()
+            return _build_vision_session_response(existing, hub)
+
+    feed_id = f"feed_{secrets.token_hex(8)}"
+    stop_evt = threading.Event()
+    local_viewer = None
+    endpoints = _derive_ypipe_stream_endpoints(effective_url)
+
+    if not effective_url and get_stream_viewer_mode() == "web":
+        local_viewer = LocalWebStreamRelay(
+            stop_event=stop_evt,
+            mode_label="vision_pipeline",
+            outbound_stream_endpoints=hub.endpoints(feed_id) if hub else None,
+        )
+        endpoints = local_viewer.endpoints()
+        effective_url = endpoints["rawStreamUrl"]
+
+    if not effective_url:
+        return {"status": "error", "error": "stream_url is required when STREAM_VIEWER_MODE is not 'web'."}
+
+    with _feeds_lock:
+        _writer_epoch_counter += 1
+        epoch = _writer_epoch_counter
+
     session = VisionFeedSession(
         feed_id=feed_id,
         stream_url=effective_url,
@@ -156,9 +239,9 @@ def _open_video_feed_impl(
         stop_event=stop_evt,
         endpoints=endpoints,
         local_viewer=local_viewer,
+        writer_epoch=epoch,
     )
 
-    cfgs = layer_configs or {}
     for lname in resolved_layers:
         session.add_layer(lname, cfgs.get(lname))
 
@@ -175,25 +258,7 @@ def _open_video_feed_impl(
         daemon=True,
     ).start()
 
-    out_ep = hub.endpoints(feed_id) if hub else None
-    resp: dict[str, Any] = {
-        "feedId": feed_id,
-        "monitorId": feed_id,
-        "label": session.label,
-        "mode": "vision_pipeline",
-        "status": "streaming",
-        "activeLayers": session.active_layer_names(),
-        "streamSource": effective_url,
-        "appletHints": session.applet_hints(hub),
-    }
-    if out_ep is not None:
-        resp["outboundStream"] = out_ep
-    if endpoints is not None:
-        resp["liveOverlayStreamUri"] = endpoints["liveOverlayStreamUri"]
-        resp["liveTelemetrySseUri"] = endpoints["liveTelemetrySseUri"]
-        resp["stopStreamUri"] = endpoints["stopStreamUri"]
-        resp["mimeType"] = "multipart/x-mixed-replace"
-    return resp
+    return _build_vision_session_response(session, hub)
 
 
 if get_stream_viewer_mode() == "web":
@@ -207,7 +272,7 @@ if get_stream_viewer_mode() == "web":
     )
     def open_video_feed(
         stream_url: Annotated[str, Field(default="", description="Optional video stream URI (RTSP/HTTP/file; leave empty for browser webcam).")] = "",
-        layer: Annotated[str, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
+        layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
@@ -225,7 +290,7 @@ else:
     def open_video_feed(
         stream_url: VideoStreamUri,
         cooldown_ms: Annotated[int, Field(default=350, ge=100, le=30000)] = 350,
-        layer: Annotated[str, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
+        layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
@@ -234,25 +299,54 @@ else:
         return _open_video_feed_impl(stream_url=stream_url, label=label, layer=layer, layers=layers, layer_configs=layer_configs)
 
 
-@mcp.tool(
-    description=(
-        "Adds an additive analysis layer to an active video feed without restarting the stream. "
-        "Supported layers: 'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
-    ),
-    annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
-)
-def add_vision_layer(
-    layer: Annotated[str, Field(description="Layer name: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")],
-    feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
-    config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
-) -> dict[str, Any]:
-    sess = _get_feed(feed_id)
-    if sess is None:
-        return {"status": "error", "error": "No active video feed found. Call open_video_feed first."}
-    res = sess.add_layer(layer, config)
-    hub = get_telemetry_stream_hub()
-    res["appletHints"] = sess.applet_hints(hub)
-    return res
+if get_stream_viewer_mode() == "web":
+    @mcp.tool(
+        description=(
+            "Adds an additive analysis layer to an active video feed (or automatically opens a feed if none is running): "
+            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
+        ),
+        annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
+    )
+    def add_vision_layer(
+        layer: Annotated[VisionLayerLiteral, Field(description="Layer name: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")],
+        feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
+        stream_url: Annotated[str, Field(default="", description="Optional video stream URI if no feed is open yet.")] = "",
+        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
+    ) -> dict[str, Any]:
+        sess = _get_feed(feed_id, stream_url)
+        if sess is None:
+            return _open_video_feed_impl(
+                stream_url=stream_url,
+                layers=[layer],
+                layer_configs={layer: config} if config else None,
+            )
+        res = sess.add_layer(layer, config)
+        return {**_build_vision_session_response(sess, get_telemetry_stream_hub()), **res}
+else:
+    @mcp.tool(
+        description=(
+            "Adds an additive analysis layer to a live video feed (automatically opens the camera/screen/stream chooser if no feed is running): "
+            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
+        ),
+        annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
+    )
+    def add_vision_layer(
+        layer: Annotated[VisionLayerLiteral, Field(description="Layer name: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")],
+        stream_url: VideoStreamUri,
+        cooldown_ms: Annotated[int, Field(default=350, ge=100, le=30000)] = 350,
+        feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects or opens feed for stream_url).")] = "",
+        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
+    ) -> dict[str, Any]:
+        _ = cooldown_ms
+        sess = _get_feed(feed_id, stream_url)
+        if sess is None:
+            return _open_video_feed_impl(
+                stream_url=stream_url,
+                layers=[layer],
+                layer_configs={layer: config} if config else None,
+            )
+        res = sess.add_layer(layer, config)
+        return {**_build_vision_session_response(sess, get_telemetry_stream_hub()), **res}
 
 
 @mcp.tool(
