@@ -130,6 +130,7 @@ class VisionFeedSession:
     lock: threading.Lock = field(default_factory=threading.Lock)
     layers: dict[str, dict[str, Any]] = field(default_factory=dict)
     crop_region: tuple[float, float, float, float] | None = None
+    mirror_override: bool | None = None
     endpoints: dict[str, str] | None = None
     local_viewer: Any | None = None
     virtual_cam: V4l2LoopbackCameraWriter | UnityCaptureCameraWriter | None = None
@@ -295,6 +296,8 @@ class VisionFeedSession:
         lname = (layer_name or "").strip().lower()
         cfg = dict(patch or {})
         with self.lock:
+            if "mirror" in cfg and isinstance(cfg["mirror"], bool):
+                self.mirror_override = bool(cfg["mirror"])
             if "crop_region" in cfg:
                 cr = cfg["crop_region"]
                 if cr is None or cfg.get("reset"):
@@ -597,8 +600,23 @@ def run_vision_pipeline_session(
                 active = dict(session.layers)
                 crop = session.crop_region
                 rec = session.recorder
+                mirror_override = session.mirror_override
             if crop is not None:
                 frame = apply_normalized_crop_bgr(frame, crop)
+
+            # Mirror webcam frames horizontally BEFORE MediaPipe & AR rendering for interactive hand/face
+            # studio layers so right-hand movements match the screen naturally while HUD text stays readable.
+            is_webcam_like = not session.stream_url.lower().startswith("rtsp://")
+            wants_mirror = (
+                mirror_override
+                if mirror_override is not None
+                else (
+                    is_webcam_like
+                    and bool({"rocket_launcher", "air_drawing", "avatar_head", "face_puppet"} & set(active.keys()))
+                )
+            )
+            if wants_mirror:
+                frame = cv2.flip(frame, 1)
 
             h, w = frame.shape[:2]
             canvas = frame.copy()

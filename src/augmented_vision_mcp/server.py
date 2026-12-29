@@ -446,9 +446,9 @@ if get_stream_viewer_mode() == "web":
         annotations=ToolAnnotations(title="Open or Attach Multi-Layer Vision Feed", readOnlyHint=False, idempotentHint=True),
     )
     def open_video_feed(
+        layer: Annotated[VisionLayerLiteral, Field(description="Required primary layer to open or attach: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher, avatar_head, face_puppet, air_drawing, rocket_launcher, privacy_shield, or style_filter.")],
         stream_url: Annotated[str, Field(default="", description="Optional video stream URI (RTSP/HTTP/file; leave empty for browser webcam).")] = "",
-        layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary layer to open or attach.")] = "",
-        layers: Annotated[list[str] | None, Field(default=None, description="List of additive layers to compose on this feed.")] = None,
+        layers: Annotated[list[str] | None, Field(default=None, description="Optional additional additive layers to compose on this feed.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
         mode: Annotated[str, Field(default="", description="Optional layer mode shorthand (e.g. 'face_overlay'/'floating_chatbot' for avatar_head, 'all_faces'/'except_primary'/'pixelate' for privacy_shield).")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
@@ -470,9 +470,9 @@ else:
     )
     def open_video_feed(
         stream_url: VideoStreamUri,
+        layer: Annotated[VisionLayerLiteral, Field(description="Required primary layer to open or attach: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher, avatar_head, face_puppet, air_drawing, rocket_launcher, privacy_shield, or style_filter.")],
         cooldown_ms: Annotated[int, Field(default=350, ge=25, le=30000)] = 350,
-        layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary layer to open or attach.")] = "",
-        layers: Annotated[list[str] | None, Field(default=None, description="List of additive layers to compose on this feed.")] = None,
+        layers: Annotated[list[str] | None, Field(default=None, description="Optional additional additive layers to compose on this feed.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
         mode: Annotated[str, Field(default="", description="Optional layer mode shorthand (e.g. 'face_overlay'/'floating_chatbot' for avatar_head, 'all_faces'/'except_primary'/'pixelate' for privacy_shield).")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
@@ -582,7 +582,8 @@ def get_feed_snapshot(
 @mcp.tool(
     description=(
         "Lists all currently open video feeds (Webcams, Screens, CCTVs) with their active layers, SSE/NDJSON/MJPEG "
-        "stream URLs, and available virtual webcam devices (Linux v4l2loopback / Windows MIT UnityCapture)."
+        "stream URLs, and available virtual webcam devices. Only call when the user explicitly asks which feeds or "
+        "virtual cameras are currently active — do NOT call before open_video_feed."
     ),
     annotations=ToolAnnotations(title="List Feeds & Virtual Cameras", readOnlyHint=True, idempotentHint=True),
 )
