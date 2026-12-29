@@ -29,8 +29,16 @@ import numpy as np
 from augmented_vision_mcp.biometric_sentinel import (
     FACE_LANDMARKER_URL,
     LatestFrameGrabber,
+    MultiPersonSentinelTracker,
     _ensure_mediapipe_model,
+    _observation_from_mediapipe_face,
     apply_normalized_crop_bgr,
+    draw_sentinel_hud_canvas,
+)
+from augmented_vision_mcp.rppg_opencv import (
+    _open_opencv_capture,
+    extract_background_ref_rgb,
+    resolve_video_capture_target,
 )
 from augmented_vision_mcp.lip_reading import (
     LipReadingLatticeDecoder,
@@ -44,7 +52,6 @@ from augmented_vision_mcp.object_counter import (
     SimpleByteTracker,
     _draw_counter_hud,
 )
-from augmented_vision_mcp.rppg_opencv import _open_opencv_capture, resolve_video_capture_target
 from augmented_vision_mcp.screen_copilot import (
     OptionalRapidOcr,
     _compute_ocr_delta,
@@ -81,7 +88,7 @@ def _create_video_face_landmarker(max_people: int = 4) -> tuple[Any | None, Any 
             base_options=BaseOptions(model_asset_path=str(model_path)),
             running_mode=vision.RunningMode.VIDEO,
             num_faces=max(1, min(6, int(max_people))),
-            output_face_blendshapes=False,
+            output_face_blendshapes=True,
             output_facial_transformation_matrixes=False,
             min_face_detection_confidence=0.35,
             min_face_presence_confidence=0.35,
@@ -107,6 +114,7 @@ class VisionFeedSession:
     started_at: float = field(default_factory=time.time)
 
     # Layer runtimes (initialized lazily when layer is added)
+    biometric_tracker: MultiPersonSentinelTracker | None = None
     lip_decoder: LipReadingLatticeDecoder | None = None
     counter_tracker: SimpleByteTracker | None = None
     counter_classes: set[str] = field(default_factory=lambda: set(DEFAULT_COUNT_CLASSES))
@@ -132,7 +140,13 @@ class VisionFeedSession:
         cfg = dict(config or {})
         with self.lock:
             self.layers[lname] = cfg
-            if lname == "lip_reading":
+            if lname == "biometrics":
+                if self.biometric_tracker is None:
+                    win_s = float(cfg.get("window_s", 10.0))
+                    self.biometric_tracker = MultiPersonSentinelTracker(window_s=win_s, max_people=6)
+                    for tid, tname in self.person_tags.items():
+                        self.biometric_tracker.set_tag(tid, tname)
+            elif lname == "lip_reading":
                 if self.lip_decoder is None:
                     self.lip_decoder = LipReadingLatticeDecoder(
                         monitor_id=self.feed_id,
@@ -199,6 +213,8 @@ class VisionFeedSession:
                 self.lip_decoder.set_vocabulary(cfg["vocabulary"])
             if lname == "biometrics" and cfg.get("track_id") and cfg.get("name"):
                 self.person_tags[str(cfg["track_id"])] = str(cfg["name"])
+                if self.biometric_tracker is not None:
+                    self.biometric_tracker.set_tag(str(cfg["track_id"]), str(cfg["name"]))
             if lname == "visual_watcher" and self.watcher_rule is not None:
                 if cfg.get("watch_query"):
                     self.watcher_rule.watch_query = str(cfg["watch_query"])
@@ -262,10 +278,12 @@ def run_vision_pipeline_session(
     last_grab_seq = 0
     last_overlay_wall = 0.0
     last_telem_wall = 0.0
+    last_rppg_eval_wall = 0.0
     overlay_seq = 0
     last_ts_ms = -1
     no_frame_timeouts = 0
     latest_lip_event: dict[str, Any] | None = None
+    latest_t_s = 0.0
 
     def push_telemetry(payload: dict[str, Any]) -> None:
         session.latest_snapshot = payload
@@ -342,6 +360,8 @@ def run_vision_pipeline_session(
 
             # Shared FaceLandmarker when biometrics or lip_reading is active
             face_lms_list: list[Any] = []
+            face_bs_list: list[Any | None] = []
+            latest_t_s = t_s
             if "biometrics" in active or "lip_reading" in active:
                 if face_landmarker is None:
                     face_landmarker, face_mp = _create_video_face_landmarker(max_people=4)
@@ -352,22 +372,88 @@ def run_vision_pipeline_session(
                     last_ts_ms = ts_ms
                     res = face_landmarker.detect_for_video(mp_img, ts_ms)
                     if res and res.face_landmarks:
-                        face_lms_list = sorted(res.face_landmarks, key=lambda lms: float(lms[1].x))
+                        raw_bs = list(res.face_blendshapes) if getattr(res, "face_blendshapes", None) else []
+                        paired = [
+                            (lms, raw_bs[i] if i < len(raw_bs) else None)
+                            for i, lms in enumerate(res.face_landmarks)
+                        ]
+                        paired.sort(key=lambda pair: float(pair[0][1].x))
+                        face_lms_list = [p[0] for p in paired]
+                        face_bs_list = [p[1] for p in paired]
 
-            # Layer: biometrics (lightweight face HUD + person count)
+            # Layer: biometrics (flat-passband POS+CHROM rPPG, HRV, blinks, gaze, posture & multi-person HUD)
             if "biometrics" in active:
-                participants = []
-                for idx, lms in enumerate(face_lms_list, start=1):
-                    tid = f"P{idx}"
-                    tag = session.person_tags.get(tid, tid)
-                    xs = [float(lm.x) * w for lm in lms]
-                    ys = [float(lm.y) * h for lm in lms]
-                    x1, y1, x2, y2 = int(max(0, min(xs))), int(max(0, min(ys))), int(min(w, max(xs))), int(min(h, max(ys)))
-                    cv2.rectangle(canvas, (x1, y1), (x2, y2), (80, 235, 160), 2)
-                    cv2.putText(canvas, tag, (x1, max(16, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 235, 160), 2, cv2.LINE_AA)
-                    participants.append({"track_id": tid, "tag": tag, "face_detected": True})
-                telem_delta["participants"] = participants
-                telem_delta["participantCount"] = len(participants)
+                if session.biometric_tracker is None:
+                    session.biometric_tracker = MultiPersonSentinelTracker(window_s=10.0, max_people=6)
+                observations = [
+                    _observation_from_mediapipe_face(
+                        frame,
+                        lms,
+                        face_bs_list[i] if i < len(face_bs_list) else None,
+                        w,
+                        h,
+                    )
+                    for i, lms in enumerate(face_lms_list)
+                ]
+                bg_rgb = extract_background_ref_rgb(frame, observations[0].bbox if len(observations) == 1 else None)
+                should_recompute_rppg = (now_wall - last_rppg_eval_wall) >= 0.75
+                if should_recompute_rppg:
+                    last_rppg_eval_wall = now_wall
+                visible_tracks = session.biometric_tracker.update_frame(
+                    observations=observations,
+                    t_s=t_s,
+                    frame_w=w,
+                    frame_h=h,
+                    recompute_vitals=should_recompute_rppg,
+                    append_rppg=True,
+                    bg_rgb=bg_rgb,
+                )
+                snap_bio = session.biometric_tracker.snapshot_for_person(t_s)
+                primary_bio = snap_bio.get("primary") or {}
+                canvas = draw_sentinel_hud_canvas(
+                    canvas,
+                    visible_tracks,
+                    now_t=t_s,
+                    focused_track_id=snap_bio.get("focusedTrackId"),
+                )
+                telem_delta["participants"] = snap_bio.get("participants") or []
+                telem_delta["participantCount"] = int(snap_bio.get("participantCount") or 0)
+                telem_delta["focusedTrackId"] = snap_bio.get("focusedTrackId")
+                telem_delta["metrics"] = {
+                    k: primary_bio.get(k)
+                    for k in (
+                        "heart_rate_bpm",
+                        "hrv_rmssd_ms",
+                        "respiration_rate_brpm",
+                        "signal_quality",
+                        "stress_score",
+                        "stress_state",
+                        "fatigue_score",
+                        "fatigue_state",
+                        "blink_rate_per_min",
+                        "perclos_pct",
+                        "eye_aspect_ratio",
+                        "posture_state",
+                        "posture_angle_deg",
+                        "slouch_duration_min",
+                        "gaze_direction",
+                        "attention_pct",
+                        "affect_state",
+                    )
+                    if k in primary_bio
+                }
+                if isinstance(primary_bio.get("bpmHistory"), list):
+                    telem_delta["bpmHistory"] = primary_bio["bpmHistory"]
+                if isinstance(primary_bio.get("stressHistory"), list):
+                    telem_delta["stressHistory"] = primary_bio["stressHistory"]
+                if isinstance(primary_bio.get("bvpWaveform"), list):
+                    telem_delta["bvpWaveform"] = primary_bio["bvpWaveform"]
+                if isinstance(primary_bio.get("gazeHistory"), list):
+                    telem_delta["gazeHistory"] = primary_bio["gazeHistory"]
+                if isinstance(primary_bio.get("eyeHistory"), list):
+                    telem_delta["eyeHistory"] = primary_bio["eyeHistory"]
+                if isinstance(primary_bio.get("postureHistory"), list):
+                    telem_delta["postureHistory"] = primary_bio["postureHistory"]
 
             # Layer: lip_reading
             if "lip_reading" in active and session.lip_decoder is not None:
@@ -501,6 +587,24 @@ def run_vision_pipeline_session(
                 }
                 push_telemetry(payload)
     finally:
+        if session.biometric_tracker is not None and session.endpoints is not None:
+            try:
+                summary = session.biometric_tracker.build_session_summary(latest_t_s)
+                req = urllib_request.Request(
+                    session.endpoints["telemetryPushUrl"],
+                    data=json.dumps({
+                        "monitorId": session.feed_id,
+                        "mode": "vision_pipeline",
+                        "status": "stopped",
+                        "sessionSummary": summary,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=1.5):
+                    pass
+            except Exception:
+                pass
         session.stop_event.set()
         grabber.close_and_release()
         if face_landmarker is not None:

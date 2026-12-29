@@ -439,36 +439,53 @@ class LatestFrameGrabber:
                 pass
 
 
-def _design_fir_bandpass(low_hz: float, high_hz: float, fs: float, num_taps: int = 65) -> np.ndarray:
-    """Designs a normalized Hamming-windowed linear-phase FIR bandpass kernel in pure NumPy."""
-    if num_taps % 2 == 0:
-        num_taps += 1
+def _flat_top_fft_bandpass(
+    signal: np.ndarray,
+    fs: float,
+    low_hz: float = 0.72,
+    high_hz: float = 3.10,
+    transition_hz: float = 0.14,
+) -> np.ndarray:
+    """Zero-phase flat-top raised-cosine FFT bandpass filter (exact 0.00 dB ripple in [low_hz..high_hz]).
+
+    Unlike short Hamming FIR filters (which attenuate resting 55-65 BPM by 3-6.5 dB and push
+    estimates upward toward ~80 BPM), this frequency-domain mask preserves unity 0.00 dB gain
+    across the entire cardiac passband while remaining safe for low-FPS webcams (6-15 FPS).
+    """
+    n = int(len(signal))
+    if n < 8:
+        return signal - float(np.mean(signal)) if n > 0 else signal.copy()
+
     nyq = 0.5 * fs
-    f1 = max(0.01, min(0.95, low_hz / nyq))
-    f2 = max(f1 + 0.02, min(0.98, high_hz / nyq))
-    m = num_taps - 1
-    n = np.arange(num_taps, dtype=np.float64) - 0.5 * m
-    # Ideal brick-wall bandpass via difference of sinc lowpasses
-    h = f2 * np.sinc(f2 * n) - f1 * np.sinc(f1 * n)
-    h *= np.hamming(num_taps)
-    # Normalize unity gain at passband center frequency
-    f_center = 0.5 * (f1 + f2)
-    center_resp = float(np.abs(np.sum(h * np.exp(-1j * math.pi * f_center * n))))
-    if center_resp > 1e-9:
-        h /= center_resp
-    return h
+    f_lo = max(0.35, min(low_hz, nyq * 0.80))
+    f_hi = max(f_lo + 0.15, min(high_hz, nyq * 0.94))
+    trans_lo = min(transition_hz, max(0.05, f_lo - 0.25))
+    trans_hi = min(transition_hz, max(0.05, nyq * 0.98 - f_hi))
 
+    pad = min(n - 1, max(8, int(round(1.5 * fs))))
+    x = np.asarray(signal, dtype=np.float64) - float(np.mean(signal))
+    padded = np.pad(x, (pad, pad), mode="reflect")
+    m = len(padded)
 
-def _zero_phase_fir_filter(signal: np.ndarray, kernel: np.ndarray) -> np.ndarray:
-    """Applies forward-backward (zero-phase) FIR filtering with reflection padding (>40 dB stopband)."""
-    pad = len(kernel) // 2
-    if len(signal) <= pad + 2:
-        pad = max(1, len(signal) - 2)
-    padded_fwd = np.pad(signal, (pad, pad), mode="reflect")
-    fwd = np.convolve(padded_fwd, kernel, mode="same")[pad : len(padded_fwd) - pad]
-    padded_rev = np.pad(fwd[::-1], (pad, pad), mode="reflect")
-    rev = np.convolve(padded_rev, kernel, mode="same")[pad : len(padded_rev) - pad]
-    return rev[::-1]
+    freqs = np.fft.rfftfreq(m, d=1.0 / fs)
+    mask = np.zeros_like(freqs, dtype=np.float64)
+
+    pass_idx = (freqs >= f_lo) & (freqs <= f_hi)
+    mask[pass_idx] = 1.0
+
+    lo_start = max(0.0, f_lo - trans_lo)
+    lo_ramp = (freqs > lo_start) & (freqs < f_lo)
+    if np.any(lo_ramp):
+        mask[lo_ramp] = 0.5 * (1.0 - np.cos(math.pi * (freqs[lo_ramp] - lo_start) / max(1e-6, f_lo - lo_start)))
+
+    hi_end = min(nyq, f_hi + trans_hi)
+    hi_ramp = (freqs > f_hi) & (freqs < hi_end)
+    if np.any(hi_ramp):
+        mask[hi_ramp] = 0.5 * (1.0 + np.cos(math.pi * (freqs[hi_ramp] - f_hi) / max(1e-6, hi_end - f_hi)))
+
+    spec = np.fft.rfft(padded) * mask
+    filtered = np.fft.irfft(spec, n=m)
+    return filtered[pad : pad + n]
 
 
 def filter_frozen_rgb_samples(
@@ -554,15 +571,25 @@ def compute_pos_bvp_signal(
     rgb_trace: np.ndarray,
     timestamps_s: np.ndarray,
     uniform_fps: float = DEFAULT_UNIFORM_FPS,
-    pos_window_s: float = 1.6,
+    pos_window_s: float = 2.0,
+    low_hz: float = 0.72,
+    high_hz: float = 3.10,
+    source_fps: float | None = None,
 ) -> tuple[np.ndarray, float]:
     """Computes the Blood Volume Pulse (BVP) waveform via Plane-Orthogonal-to-Skin (POS).
+
+    Uses a 2.0s sliding normalization window and a flat-top raised-cosine FFT bandpass
+    (exact 0.00 dB gain across [45..180 BPM]) with automatic Nyquist clamping for low-FPS
+    webcams (down to ~5-10 FPS) and uniform time-grid resampling for jittery MJPEG feeds.
 
     Args:
         rgb_trace: Array of shape (N, 3) containing spatial-mean [R, G, B] values per frame.
         timestamps_s: Monotonic timestamps in seconds of shape (N,).
         uniform_fps: Target uniform resampling rate in Hz to remove network jitter.
-        pos_window_s: Sliding temporal normalization window length in seconds (Wang et al. 2017: 1.6s).
+        pos_window_s: Sliding temporal normalization window length in seconds (2.0s covers resting HR).
+        low_hz: Flat-passband lower edge in Hz (default 0.72 Hz = 43.2 BPM).
+        high_hz: Flat-passband upper edge in Hz (automatically clamped below 0.44 * source_fps).
+        source_fps: Effective native FPS of the input camera/stream (for Nyquist-safe clamping).
 
     Returns:
         Tuple of (detrended_bvp_signal, uniform_fps).
@@ -570,8 +597,8 @@ def compute_pos_bvp_signal(
     if rgb_trace.ndim != 2 or rgb_trace.shape[1] != 3:
         raise ValueError("rgb_trace must have shape (N, 3) in [R, G, B] order")
     n_raw = rgb_trace.shape[0]
-    if n_raw < 24:
-        raise ValueError(f"Insufficient frames for rPPG estimation ({n_raw} < 24)")
+    if n_raw < 16:
+        raise ValueError(f"Insufficient frames for rPPG estimation ({n_raw} < 16)")
 
     t0 = float(timestamps_s[0])
     rel_t = np.asarray(timestamps_s, dtype=np.float64) - t0
@@ -583,6 +610,10 @@ def compute_pos_bvp_signal(
     for i in range(1, len(rel_t)):
         if rel_t[i] <= rel_t[i - 1]:
             rel_t[i] = rel_t[i - 1] + 1e-4
+
+    eff_src_fps = source_fps if (source_fps is not None and source_fps > 1.0) else ((n_raw - 1) / max(duration, 1e-3))
+    eff_high_hz = min(high_hz, 0.44 * eff_src_fps, 0.45 * uniform_fps)
+    eff_low_hz = min(low_hz, max(0.55, eff_high_hz - 0.35))
 
     n_uniform = max(32, int(round(duration * uniform_fps)) + 1)
     t_uniform = np.linspace(0.0, duration, n_uniform, dtype=np.float64)
@@ -599,8 +630,7 @@ def compute_pos_bvp_signal(
     win_len = max(12, int(round(pos_window_s * uniform_fps)))
     bvp = np.zeros(n_uniform, dtype=np.float64)
 
-    # Exact Wang et al. (IEEE TBME 2017) local 1.6s sliding-window mean normalization first
-    # so multiplicative illumination swings (1 + i(t)) cancel locally before linear bandpass filtering
+    # Local 2.0s sliding-window POS normalization (Wang et al. 2017) cleanly spans full resting beats
     if n_uniform <= win_len:
         cn = rgb_u / mean_global
         s1 = cn[:, 1] - cn[:, 2]
@@ -618,13 +648,12 @@ def compute_pos_bvp_signal(
             h = s1 + alpha * s2
             bvp[start:end] += h - np.mean(h)
 
-    # Steep zero-phase 65-tap FIR bandpass ([0.75..3.30 Hz] = [45..198 BPM], >40 dB stopband below 0.68 Hz)
-    fir_bp = _design_fir_bandpass(low_hz=0.75, high_hz=3.30, fs=uniform_fps, num_taps=65)
-    clean_pos = _zero_phase_fir_filter(bvp, fir_bp)
+    # Zero-ripple flat-top FFT bandpass (0.00 dB across resting and active cardiac frequencies)
+    clean_pos = _flat_top_fft_bandpass(bvp, fs=uniform_fps, low_hz=eff_low_hz, high_hz=eff_high_hz)
 
-    # Compute companion CHROM projection and fuse coherently when in-phase/anti-phase for universal robustness
+    # Companion CHROM projection filtered with identical flat passband for illumination resilience
     raw_chrom = _compute_chrom_projection(rgb_u, win_len)
-    clean_chrom = _zero_phase_fir_filter(raw_chrom, fir_bp)
+    clean_chrom = _flat_top_fft_bandpass(raw_chrom, fs=uniform_fps, low_hz=eff_low_hz, high_hz=eff_high_hz)
 
     pos_std = float(np.std(clean_pos))
     chrom_std = float(np.std(clean_chrom))
@@ -641,29 +670,27 @@ def compute_pos_bvp_signal(
     else:
         clean_bvp = clean_pos
 
-    # Stationary-subject Green hemoglobin reinforcement: in 8-bit MJPEG (YCbCr 4:2:0), luminance/Green has
-    # 2-4x finer quantization and 3x stronger hemoglobin absorption than chroma-subsampled R/B channels.
-    # Only engage when overall intensity swing is stationary (rel_green_std < 0.014, i.e. no illumination ramp).
+    # Stationary-subject Green hemoglobin reinforcement (capped at 0.55 weight so POS+CHROM stays anchored)
     if rel_green_std < 0.014:
         g_centered = (rgb_u[:, 1] / max(1.0, float(mean_global[0, 1]))) - 1.0
-        green_bp = _zero_phase_fir_filter(g_centered, fir_bp)
+        green_bp = _flat_top_fft_bandpass(g_centered, fs=uniform_fps, low_hz=eff_low_hz, high_hz=eff_high_hz)
         g_std = float(np.std(green_bp))
         b_std = float(np.std(clean_bvp))
         if g_std > 1e-9 and b_std > 1e-9:
             green_norm = (green_bp - np.mean(green_bp)) / g_std
             bvp_norm = (clean_bvp - np.mean(clean_bvp)) / b_std
-            # Weight by cardiac-band spectral peak-to-median concentration so cleaner channel leads
             win_h = np.hanning(n_uniform)
             f_grid = np.fft.rfftfreq(2048, d=1.0 / uniform_fps)
-            c_mask = (f_grid >= 0.78) & (f_grid <= 3.10)
-            p_bvp = np.abs(np.fft.rfft(bvp_norm * win_h, n=2048)[c_mask]) ** 2
-            p_grn = np.abs(np.fft.rfft(green_norm * win_h, n=2048)[c_mask]) ** 2
-            prom_bvp = float(np.max(p_bvp) / (np.median(p_bvp) + 1e-12))
-            prom_grn = float(np.max(p_grn) / (np.median(p_grn) + 1e-12))
-            w_green = min(0.92, max(0.25, prom_grn / max(0.35 * prom_bvp + prom_grn, 1e-9)))
-            g_corr = float(np.mean(bvp_norm * green_norm))
-            aligned_green = green_norm if g_corr >= 0 else -green_norm
-            clean_bvp = (1.0 - w_green) * bvp_norm + w_green * aligned_green
+            c_mask = (f_grid >= eff_low_hz) & (f_grid <= eff_high_hz)
+            if np.any(c_mask):
+                p_bvp = np.abs(np.fft.rfft(bvp_norm * win_h, n=2048)[c_mask]) ** 2
+                p_grn = np.abs(np.fft.rfft(green_norm * win_h, n=2048)[c_mask]) ** 2
+                prom_bvp = float(np.max(p_bvp) / (np.median(p_bvp) + 1e-12))
+                prom_grn = float(np.max(p_grn) / (np.median(p_grn) + 1e-12))
+                w_green = min(0.55, max(0.15, 0.55 * prom_grn / max(prom_bvp + prom_grn, 1e-9)))
+                g_corr = float(np.mean(bvp_norm * green_norm))
+                aligned_green = green_norm if g_corr >= 0 else -green_norm
+                clean_bvp = (1.0 - w_green) * bvp_norm + w_green * aligned_green
 
     std_val = float(np.std(clean_bvp))
     if std_val > 1e-9:
@@ -715,8 +742,11 @@ def estimate_vitals_from_rgb_trace(
     elif mean_luminance > 242.0:
         lighting_status = "overexposed_glare"
 
-    if n_frames < 22 or duration_s < 1.8 or eff_fps < 5.5:
-        status_code = "video_stream_frozen_or_lagging" if (raw_n_frames >= 25 and eff_fps < 5.5) else "insufficient_window_frames"
+    min_frames_needed = 16
+    min_fps_needed = 4.5
+    min_dur_needed = 2.8 if eff_fps < 8.0 else 1.8
+    if n_frames < min_frames_needed or duration_s < min_dur_needed or eff_fps < min_fps_needed:
+        status_code = "video_stream_frozen_or_lagging" if (raw_n_frames >= 20 and eff_fps < min_fps_needed) else "insufficient_window_frames"
         return (
             RppgMeasurement(
                 heart_rate_bpm=None,
@@ -732,13 +762,26 @@ def estimate_vitals_from_rgb_trace(
                 frames_analyzed=n_frames,
                 window_duration_s=duration_s,
                 effective_fps=eff_fps,
-                algorithm="POS_CHROM_ZeroPhaseFIR_OpenCV",
+                algorithm="POS_CHROM_FlatFFT_OpenCV",
                 status=status_code,
             ),
             np.zeros(0, dtype=np.float64),
         )
 
-    bvp, fs = compute_pos_bvp_signal(rgb_unique, ts_unique, uniform_fps=DEFAULT_UNIFORM_FPS)
+    f_low = max(0.55, min_bpm / 60.0)
+    f_high = min(DEFAULT_UNIFORM_FPS * 0.45, eff_fps * 0.44, max_bpm / 60.0)
+    if f_high <= f_low + 0.15:
+        f_high = min(DEFAULT_UNIFORM_FPS * 0.45, max(f_low + 0.25, eff_fps * 0.47))
+
+    bvp, fs = compute_pos_bvp_signal(
+        rgb_unique,
+        ts_unique,
+        uniform_fps=DEFAULT_UNIFORM_FPS,
+        pos_window_s=2.0,
+        low_hz=max(0.68, f_low),
+        high_hz=f_high,
+        source_fps=eff_fps,
+    )
     n_u = len(bvp)
 
     # Zero-padded Hann-windowed rFFT for < 0.3 BPM bin resolution
@@ -748,19 +791,16 @@ def estimate_vitals_from_rgb_trace(
     power = (np.abs(spec) ** 2) / max(1.0, float(np.sum(window**2)))
     freqs_hz = np.fft.rfftfreq(n_fft, d=1.0 / fs)
 
-    f_low = max(0.5, min_bpm / 60.0)
-    f_high = min(fs * 0.45, max_bpm / 60.0)
     band_mask = (freqs_hz >= f_low) & (freqs_hz <= f_high)
     if not np.any(band_mask):
         raise ValueError(f"Empty cardiac frequency band [{min_bpm}, {max_bpm}] BPM")
 
     band_indices = np.flatnonzero(band_mask)
     p_band_max = float(np.max(power[band_indices]))
-    # Harmonic Sum Spectrum (P(f0) + 0.35 * P(2*f0)) evaluated strictly at genuine local spectral peaks
-    # (>= 25% of max power): prevents dicrotic-notch 2nd harmonics (~140-165 BPM) from beating the true
-    # resting fundamental (~65-85 BPM) while keeping peak_idx on a concave local maximum for parabolic fit.
+    # Flat-passband Harmonic Sum Spectrum (P(f0) + 0.30 * P(2*f0)) within true camera Nyquist (0.44 * eff_fps)
     scored_band = power[band_indices].copy()
     max_harm_idx = len(power) - 1
+    nyq_safe_hz = min(fs * 0.45, eff_fps * 0.44)
     for pos_k, b_idx in enumerate(band_indices):
         ib = int(b_idx)
         p_val = float(power[ib])
@@ -769,19 +809,14 @@ def estimate_vitals_from_rgb_trace(
         score_val = p_val
         if is_local_max and p_val >= 0.25 * p_band_max:
             idx_2f = ib * 2
-            if idx_2f <= max_harm_idx and freqs_hz[idx_2f] <= fs * 0.45:
+            if idx_2f <= max_harm_idx and freqs_hz[idx_2f] <= nyq_safe_hz:
                 lo2 = max(0, idx_2f - 2)
                 hi2 = min(len(power), idx_2f + 3)
-                score_val = p_val + 0.35 * float(np.max(power[lo2:hi2]))
-        # Gentle high-frequency white-noise guard above 146 BPM (keeps [45..146 BPM] 100% flat)
-        if f_cand_bpm > 146.0:
-            excess = min(1.0, (f_cand_bpm - 146.0) / 52.0)
-            score_val *= 1.0 - 0.48 * excess
+                score_val = p_val + 0.30 * float(np.max(power[lo2:hi2]))
         # Temporal continuity prior: gently reinforces the active cardiac ridge around prev_bpm
-        # to prevent single-frame harmonic (2*f0) or sub-harmonic (0.5*f0) jumps (e.g. 54 <-> 120 BPM)
         if prev_bpm is not None and 40.0 <= prev_bpm <= 200.0:
             dist = (f_cand_bpm - prev_bpm) / 14.0
-            score_val *= 1.0 + 0.38 * math.exp(-0.5 * dist * dist)
+            score_val *= 1.0 + 0.32 * math.exp(-0.5 * dist * dist)
         scored_band[pos_k] = score_val
     local_peak_offset = int(np.argmax(scored_band))
     peak_idx = int(band_indices[local_peak_offset])
@@ -800,7 +835,21 @@ def estimate_vitals_from_rgb_trace(
 
     f_peak_hz = _interp_peak_hz(peak_idx)
 
-    # Disambiguate low-edge drift / sub-harmonic lock (< 56 BPM) vs true normal cardiac peak (58..135 BPM):
+    # Guard against 2nd-harmonic doubling on resting pulses (e.g., 124 BPM locking instead of 62 BPM)
+    if f_peak_hz > (105.0 / 60.0):
+        f_half = 0.5 * f_peak_hz
+        if (44.0 / 60.0) <= f_half <= (95.0 / 60.0) and f_half >= f_low:
+            half_mask = np.abs(freqs_hz - f_half) <= 0.10
+            if np.any(half_mask):
+                half_indices = np.flatnonzero(half_mask)
+                half_idx = int(half_indices[int(np.argmax(power[half_indices]))])
+                if float(power[half_idx]) >= 0.48 * float(power[peak_idx]):
+                    f_half_est = _interp_peak_hz(half_idx)
+                    if _autocorrelation_periodicity(bvp, fs, f_half_est) >= 0.22:
+                        peak_idx = half_idx
+                        f_peak_hz = f_half_est
+
+    # Disambiguate low-edge drift / sub-harmonic lock (< 54 BPM) vs true normal cardiac peak (56..135 BPM):
     # A genuine athletic ~48-55 BPM pulse has strong lag-T autocorrelation AND/OR a 2nd harmonic at 96-110 BPM;
     # residual slow sway/AWB drift lacks beat periodicity while the true cardiac peak in [58..135 BPM] is periodic.
     if f_peak_hz < (56.0 / 60.0):
@@ -870,7 +919,7 @@ def estimate_vitals_from_rgb_trace(
         frames_analyzed=n_frames,
         window_duration_s=duration_s,
         effective_fps=eff_fps,
-        algorithm="POS_CHROM_ZeroPhaseFIR_OpenCV",
+        algorithm="POS_CHROM_FlatFFT_OpenCV",
         status=status,
     )
     return measurement, bvp

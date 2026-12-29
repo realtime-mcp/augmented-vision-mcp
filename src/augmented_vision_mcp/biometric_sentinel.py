@@ -1002,7 +1002,7 @@ class MultiPersonSentinelTracker:
 
     def __init__(
         self,
-        window_s: float = 7.0,
+        window_s: float = 10.0,
         max_people: int = 6,
         face_profile_store: Any | None = None,
         profile_namespace: str = "default",
@@ -1480,7 +1480,7 @@ class MultiPersonSentinelTracker:
             self._recompute_person_rppg_unlocked(tr)
 
     def _recompute_person_rppg_unlocked(self, tr: TrackedPersonState) -> None:
-        if tr.feed_status == "video_frozen" or len(tr.rppg_samples) < 22:
+        if tr.feed_status == "video_frozen" or len(tr.rppg_samples) < 16:
             return
         span_s = tr.rppg_samples[-1][0] - tr.rppg_samples[0][0]
         if span_s < 2.2:
