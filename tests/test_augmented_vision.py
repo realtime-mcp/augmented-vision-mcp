@@ -64,6 +64,72 @@ class AugmentedVisionMcpTest(unittest.TestCase):
     def test_mcp_server_registers_clean_disjunct_tools(self) -> None:
         self.assertEqual(mcp.name, "augmented-vision-mcp")
 
+    def test_lip_reading_onnx_direct_transcript_collection_and_removal(self) -> None:
+        from augmented_vision_mcp.lip_applet import LipAppletRuntime
+
+        rt = LipAppletRuntime(port=0)
+        self.assertFalse(rt.llm_enabled)
+        ev = rt.handle_lip_candidates_event(
+            {
+                "monitorId": "feed_lip1",
+                "utteranceId": "utt_1",
+                "isFinal": True,
+                "top1Text": "hello world",
+                "hypotheses": [{"text": "hello world", "score": 0.91}],
+                "slots": [{"candidates": [{"word": "hello"}, {"word": "world"}]}],
+            }
+        )
+        self.assertEqual(ev["rescoringMode"], "onnx_top1_direct")
+        self.assertFalse(ev["llmTriggered"])
+        self.assertEqual(ev["committedText"], "hello world")
+
+        sess = VisionFeedSession(feed_id="feed_lip1", stream_url="test://cam", label="Lip Test")
+        sess.add_layer("lip_reading")
+        sess.record_lip_utterance({"isFinal": True, "utteranceId": "utt_1", "top1Text": "hello world"})
+        sess.record_lip_utterance({"isFinal": True, "utteranceId": "utt_2", "hypotheses": [{"text": "how are you"}]})
+        rem = sess.remove_layer("lip_reading")
+        self.assertEqual(rem["completeTranscript"], "hello world how are you")
+        self.assertEqual(rem["utteranceCount"], 2)
+
+    def test_visual_watcher_hand_object_ocr_and_red_alert_matching(self) -> None:
+        from augmented_vision_mcp.object_counter import Detection
+        from augmented_vision_mcp.visual_watcher import (
+            evaluate_watch_match,
+            query_wants_hand_detection,
+            resolve_query_target_classes,
+        )
+
+        self.assertTrue(query_wants_hand_detection("alert when I raise my hand"))
+        self.assertTrue(query_wants_hand_detection("wave or fist"))
+        self.assertFalse(query_wants_hand_detection("delivery van"))
+        self.assertIn("truck", resolve_query_target_classes("delivery van"))
+        self.assertIn("cup", resolve_query_target_classes("coffee mug"))
+
+        blank = np.zeros((64, 64, 3), dtype=np.uint8)
+        ok, conf, reason, _ = evaluate_watch_match(
+            blank,
+            [Detection(bbox=(10, 10, 40, 40), label="hand", score=0.92)],
+            watch_query="hand",
+            target_classes={"hand"},
+        )
+        self.assertTrue(ok)
+        self.assertGreater(conf, 0.8)
+        self.assertIn("hand", reason)
+
+        ok_ocr, _, reason_ocr, _ = evaluate_watch_match(
+            blank, [], watch_query="build failed error", target_classes=set(), ocr_text="CI Pipeline: build FAILED"
+        )
+        self.assertTrue(ok_ocr)
+        self.assertIn("failed", reason_ocr.lower())
+
+        red_img = np.zeros((64, 64, 3), dtype=np.uint8)
+        red_img[:, :, 2] = 240
+        ok_red, _, reason_red, _ = evaluate_watch_match(
+            red_img, [], watch_query="red alert light", target_classes=set()
+        )
+        self.assertTrue(ok_red)
+        self.assertIn("Red alert", reason_red)
+
     def test_flat_passband_rppg_accuracy_across_high_and_low_fps(self) -> None:
         from augmented_vision_mcp.rppg_opencv import (
             _flat_top_fft_bandpass,

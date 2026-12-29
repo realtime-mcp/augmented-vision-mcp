@@ -129,7 +129,7 @@ def build_lip_subtitles_mcp_app_html() -> str:
       </div>
       <div class="pane pane-llm">
         <div class="pane-hdr">
-          <span>2. Steered LLM (Cleaned)</span>
+          <span id="outPaneTitle">2. Collected Transcript (ONNX Top-1)</span>
           <span class="diff-badge same" id="llmDiffBadge">—</span>
         </div>
         <div class="subtitles" id="subtitleBox">
@@ -141,7 +141,7 @@ def build_lip_subtitles_mcp_app_html() -> str:
     <div id="researchOptIn" style="display:none;border:1px dashed var(--border);border-radius:8px;padding:7px 9px;font-size:11px;color:var(--muted);gap:6px;flex-direction:column;">
       <label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;">
         <input id="researchConfirmCb" type="checkbox" style="margin-top:2px;" />
-        <span>I confirm the Auto-AVSR LRS3 INT8 ONNX model (203 MB) is strictly for <strong>non-commercial research use only</strong> (not production/commercial).</span>
+        <span>I confirm I will <strong>NOT</strong> use the Auto-AVSR LRS3 INT8 ONNX model (203 MB) for any commercial or production application — strictly <strong>non-commercial research prototype use only</strong>.</span>
       </label>
       <div style="display:flex;align-items:center;gap:8px;">
         <button id="downloadVsrBtn" type="button" disabled style="border:1px solid var(--accent);background:var(--chip);color:var(--accent);border-radius:6px;padding:4px 9px;font-size:11px;font-weight:600;cursor:pointer;opacity:0.55;">
@@ -154,6 +154,9 @@ def build_lip_subtitles_mcp_app_html() -> str:
       <input id="vocabInput" type="text" placeholder="Add domain vocabulary hints (e.g. pipeline, heartbeat, kubernetes)..." />
       <button type="submit">Bias Words</button>
     </form>
+    <div style="font-size:10px;color:var(--muted);opacity:0.85;line-height:1.35;">
+      Research prototype showing what is possible with 100% local in-memory processing (no video/audio recorded or uploaded). Obtain informed consent of visible individuals (GDPR Art. 9). Non-commercial use only; not for medical, workplace, or educational monitoring (EU AI Act Art. 5(1)(f)).
+    </div>
   </div>
 <script>
 (function () {
@@ -359,11 +362,15 @@ def build_lip_subtitles_mcp_app_html() -> str:
         return;
       }
       hasLiveEvent = true;
+      var outTitle = document.getElementById("outPaneTitle");
+      if (outTitle) {
+        outTitle.textContent = parsed.steeringApplied ? "2. Steered LLM (Cleaned)" : "2. Collected Transcript (ONNX Top-1)";
+      }
       var who = parsed.personLabel || parsed.trackId || "Speaker";
       var tokInfo = parsed.biasedTokenCount ? (" " + parsed.biasedTokenCount + " tok") : "";
       var llmTag = parsed.steeringApplied
         ? (parsed.grammarConstrained ? (" • Steered LLM (Grammar+Bias" + tokInfo + ")") : (" • Logit-Biased LLM" + tokInfo))
-        : (parsed.fallback ? (" • Fallback (" + parsed.fallback + ")") : " • Lattice");
+        : (parsed.rescoringMode === "onnx_top1_direct" ? " • Direct ONNX Top-1" : (parsed.fallback ? (" • Fallback (" + parsed.fallback + ")") : " • Lattice"));
       var badge = who + llmTag + (parsed.latencyMs ? (" • " + parsed.latencyMs + "ms") : "");
       var slotsArr = Array.isArray(parsed.slots) ? parsed.slots : [];
       var rawTop1 = parsed.rawTop1Text || (Array.isArray(parsed.hypotheses) && parsed.hypotheses[0] ? parsed.hypotheses[0].text : "");

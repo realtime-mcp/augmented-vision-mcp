@@ -180,6 +180,26 @@ def _get_feed(feed_id: str | None = None, stream_url: str | None = None) -> Visi
     return None
 
 
+_PRIVACY_RESEARCH_NOTICE = (
+    "Research prototype showing what is possible with 100% local in-memory processing (no video or audio "
+    "is recorded or uploaded). Always obtain informed consent of visible individuals (GDPR Art. 9). "
+    "Not a medical device and not for workplace or educational emotion monitoring (EU AI Act Art. 5(1)(f))."
+)
+
+_VISUAL_WATCHER_OBJECTS_DOC = (
+    "For layer='visual_watcher', set config={'watch_query': ..., 'action_prompt': ..., 'auto_run_prompt': bool, "
+    "'cooldown_s': 30, 'confirm_frames': 3}. Detectable targets in watch_query: "
+    "(1) Hands & gestures (built-in MediaPipe HandLandmarker, zero extra download): "
+    "hand, hands, wave, waving, palm, finger, fingers, thumb, thumbs, peace, fist; "
+    "(2) People, vehicles, animals & everyday objects (80 COCO classes with YOLOX ONNX, or OpenCV MOG2 motion fallback): "
+    "person/someone/visitor/intruder, car/truck/bus/van/delivery/vehicle/bicycle/motorcycle, "
+    "dog/cat/bird/pet, cup/mug/coffee, bottle, cell phone/phone, laptop, backpack/handbag/suitcase/package/parcel/box, "
+    "chair, book, keyboard, mouse, tv, stop sign, etc.; "
+    "(3) On-screen text alerts (with optional RapidOCR): any keyword such as 'error', 'failed', 'offline', 'alert'; "
+    "(4) Color cues (built-in OpenCV): 'red alert', 'red error', 'red light', 'red warning', 'red led'."
+)
+
+
 def _build_vision_session_response(session: VisionFeedSession, hub: Any) -> dict[str, Any]:
     out_ep = hub.endpoints(session.feed_id) if hub else None
     resp: dict[str, Any] = {
@@ -191,6 +211,7 @@ def _build_vision_session_response(session: VisionFeedSession, hub: Any) -> dict
         "activeLayers": session.active_layer_names(),
         "streamSource": session.stream_url,
         "appletHints": session.applet_hints(hub),
+        "privacyNotice": _PRIVACY_RESEARCH_NOTICE,
     }
     if out_ep is not None:
         resp["outboundStream"] = out_ep
@@ -305,7 +326,9 @@ if get_stream_viewer_mode() == "web":
         description=(
             "Opens a live multi-layer vision feed (Webcam, Screen, Part of Screen, CCTV RTSP, or Video File) "
             "with one or more initial additive layers: 'biometrics', 'lip_reading', 'object_counter', "
-            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds."
+            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds. "
+            "Research prototype (100% local in-memory, GDPR Art. 9 / EU AI Act Art. 5(1)(f) compliant). "
+            + _VISUAL_WATCHER_OBJECTS_DOC
         ),
         annotations=ToolAnnotations(title="Open Multi-Layer Video Feed", readOnlyHint=True),
     )
@@ -314,7 +337,7 @@ if get_stream_viewer_mode() == "web":
         layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
-        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
+        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name (e.g. {'visual_watcher': {'watch_query': 'hand', 'action_prompt': 'Greet the user'}}).")] = None,
     ) -> dict[str, Any]:
         return _open_video_feed_impl(stream_url=stream_url, label=label, layer=layer, layers=layers, layer_configs=layer_configs)
 else:
@@ -322,7 +345,9 @@ else:
         description=(
             "Opens a live multi-layer vision feed (Webcam, Screen, Part of Screen, CCTV RTSP, or Video File) "
             "with one or more initial additive layers: 'biometrics', 'lip_reading', 'object_counter', "
-            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds."
+            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds. "
+            "Research prototype (100% local in-memory, GDPR Art. 9 / EU AI Act Art. 5(1)(f) compliant). "
+            + _VISUAL_WATCHER_OBJECTS_DOC
         ),
         annotations=ToolAnnotations(title="Open Multi-Layer Video Feed", readOnlyHint=True),
     )
@@ -332,7 +357,7 @@ else:
         layer: Annotated[OptionalVisionLayerLiteral, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
-        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
+        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name (e.g. {'visual_watcher': {'watch_query': 'hand', 'action_prompt': 'Greet the user'}}).")] = None,
     ) -> dict[str, Any]:
         _ = cooldown_ms
         return _open_video_feed_impl(stream_url=stream_url, label=label, layer=layer, layers=layers, layer_configs=layer_configs)
@@ -342,7 +367,8 @@ if get_stream_viewer_mode() == "web":
     @mcp.tool(
         description=(
             "Adds an additive analysis layer to an active video feed (or automatically opens a feed if none is running): "
-            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
+            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'. "
+            + _VISUAL_WATCHER_OBJECTS_DOC
         ),
         annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
     )
@@ -350,7 +376,7 @@ if get_stream_viewer_mode() == "web":
         layer: Annotated[VisionLayerLiteral, Field(description="Layer name: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")],
         feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
         stream_url: Annotated[str, Field(default="", description="Optional video stream URI if no feed is open yet.")] = "",
-        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
+        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, action_prompt, auto_run_prompt, tripwire, vocabulary, instruction).")] = None,
     ) -> dict[str, Any]:
         sess = _get_feed(feed_id, stream_url)
         if sess is None:
@@ -365,7 +391,8 @@ else:
     @mcp.tool(
         description=(
             "Adds an additive analysis layer to a live video feed (automatically opens the camera/screen/stream chooser if no feed is running): "
-            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
+            "'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'. "
+            + _VISUAL_WATCHER_OBJECTS_DOC
         ),
         annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
     )
@@ -374,7 +401,7 @@ else:
         stream_url: VideoStreamUri,
         cooldown_ms: Annotated[int, Field(default=350, ge=100, le=30000)] = 350,
         feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects or opens feed for stream_url).")] = "",
-        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
+        config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, action_prompt, auto_run_prompt, tripwire, vocabulary, instruction).")] = None,
     ) -> dict[str, Any]:
         _ = cooldown_ms
         sess = _get_feed(feed_id, stream_url)
@@ -405,7 +432,8 @@ def remove_vision_layer(
 @mcp.tool(
     description=(
         "Configures an active layer or region on a running video feed: crop_region ({x,y,width,height}), "
-        "tripwire ({x1,y1,x2,y2} or clear_tripwire=true), vocabulary (word list), watch_query, action_prompt, or person tags."
+        "tripwire ({x1,y1,x2,y2} or clear_tripwire=true), vocabulary (word list), watch_query, action_prompt, or person tags. "
+        + _VISUAL_WATCHER_OBJECTS_DOC
     ),
     annotations=ToolAnnotations(title="Configure Vision Layer", readOnlyHint=False, idempotentHint=True),
 )
@@ -460,13 +488,17 @@ def list_video_feeds() -> dict[str, Any]:
 
 
 @mcp.tool(
-    description="Stops and closes an open video feed (or all feeds if feed_id is empty).",
+    description=(
+        "Stops and closes an open video feed (or all feeds if feed_id is empty). "
+        "When lip_reading was active, returns the complete collected lip-reading transcript (completeTranscript, utterances)."
+    ),
     annotations=ToolAnnotations(title="Close Video Feed", readOnlyHint=False, idempotentHint=True),
 )
 def close_video_feed(
     feed_id: Annotated[str, Field(default="", description="Target feedId (empty stops all active feeds).")] = "",
 ) -> dict[str, Any]:
     stopped: list[str] = []
+    lip_transcripts: dict[str, dict[str, Any]] = {}
     with _feeds_lock:
         targets = (
             [_feeds[feed_id]] if feed_id and feed_id in _feeds else list(_feeds.values())
@@ -475,7 +507,15 @@ def close_video_feed(
         if not s.stop_event.is_set():
             s.stop_event.set()
             stopped.append(s.feed_id)
-    return {"stoppedFeeds": stopped, "count": len(stopped)}
+        if s.lip_decoder is not None:
+            lip_transcripts[s.feed_id] = s.get_lip_transcript_summary()
+    out: dict[str, Any] = {"stoppedFeeds": stopped, "count": len(stopped)}
+    if len(lip_transcripts) == 1:
+        only_summary = next(iter(lip_transcripts.values()))
+        out.update(only_summary)
+    elif lip_transcripts:
+        out["lipTranscripts"] = lip_transcripts
+    return out
 
 
 @mcp.tool(
@@ -584,7 +624,8 @@ def set_lip_reading_vocabulary(words: list[str], monitor_id: str = "") -> dict[s
 @mcp.tool(
     description=(
         "Downloads the optional research-only Auto-AVSR INT8 ONNX lip-reading model (203 MB) ONLY after the user "
-        "explicitly confirms accept_non_commercial_research_only=true."
+        "explicitly confirms accept_non_commercial_research_only=true (strictly non-commercial research prototype use only; "
+        "never call with true without explicit user confirmation)."
     ),
     annotations=ToolAnnotations(title="Download Research-Only ONNX Lip-Reading Model", readOnlyHint=False, idempotentHint=True),
 )

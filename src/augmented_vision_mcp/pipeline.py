@@ -116,6 +116,7 @@ class VisionFeedSession:
     # Layer runtimes (initialized lazily when layer is added)
     biometric_tracker: MultiPersonSentinelTracker | None = None
     lip_decoder: LipReadingLatticeDecoder | None = None
+    committed_lip_utterances: list[dict[str, Any]] = field(default_factory=list)
     counter_tracker: SimpleByteTracker | None = None
     counter_classes: set[str] = field(default_factory=lambda: set(DEFAULT_COUNT_CLASSES))
     watcher_rule: VisualWatchRule | None = None
@@ -181,11 +182,51 @@ class VisionFeedSession:
                 self.copilot_prev_ocr = ""
         return {"feedId": self.feed_id, "layer": lname, "activeLayers": self.active_layer_names(), "config": cfg}
 
+    def record_lip_utterance(self, ev: dict[str, Any]) -> None:
+        if not ev or not ev.get("isFinal"):
+            return
+        hyps = ev.get("hypotheses") if isinstance(ev.get("hypotheses"), list) else []
+        top1 = ""
+        if hyps and isinstance(hyps[0], dict):
+            top1 = str(hyps[0].get("text") or "").strip()
+        if not top1:
+            top1 = str(ev.get("top1Text") or "").strip()
+        if not top1:
+            return
+        with self.lock:
+            self.committed_lip_utterances.append(
+                {
+                    "utteranceId": ev.get("utteranceId"),
+                    "trackId": ev.get("trackId") or "P1",
+                    "personLabel": ev.get("personLabel") or ev.get("trackId") or "P1",
+                    "text": top1,
+                    "t_s": ev.get("t_s"),
+                    "durationSec": ev.get("durationSec"),
+                }
+            )
+
+    def get_lip_transcript_summary(self) -> dict[str, Any]:
+        with self.lock:
+            utts = list(self.committed_lip_utterances)
+        return {
+            "completeTranscript": " ".join(u["text"] for u in utts if u.get("text")),
+            "utteranceCount": len(utts),
+            "utterances": utts,
+        }
+
     def remove_layer(self, layer_name: str) -> dict[str, Any]:
         lname = (layer_name or "").strip().lower()
         with self.lock:
             removed = self.layers.pop(lname, None) is not None
-        return {"feedId": self.feed_id, "layer": lname, "removed": removed, "activeLayers": self.active_layer_names()}
+        out: dict[str, Any] = {
+            "feedId": self.feed_id,
+            "layer": lname,
+            "removed": removed,
+            "activeLayers": self.active_layer_names(),
+        }
+        if lname == "lip_reading":
+            out.update(self.get_lip_transcript_summary())
+        return out
 
     def configure_layer(self, layer_name: str, patch: dict[str, Any]) -> dict[str, Any]:
         lname = (layer_name or "").strip().lower()
@@ -279,6 +320,7 @@ def run_vision_pipeline_session(
     last_overlay_wall = 0.0
     last_telem_wall = 0.0
     last_rppg_eval_wall = 0.0
+    last_watcher_ocr_wall = 0.0
     overlay_seq = 0
     last_ts_ms = -1
     no_frame_timeouts = 0
@@ -467,6 +509,7 @@ def run_vision_pipeline_session(
                         ev = session.lip_decoder.update(obs)
                         if ev is not None:
                             latest_lip_event = ev
+                            session.record_lip_utterance(ev)
                             if stream_hub is not None:
                                 stream_hub.publish(session.feed_id, "lip_candidates", ev)
                             telem_delta["lipCandidates"] = ev
@@ -532,11 +575,16 @@ def run_vision_pipeline_session(
                     hand_landmarker, hand_mp = _create_hand_landmarker(max_hands=2)
                 w_dets = _detect_hands_in_frame(frame, hand_landmarker, hand_mp) if (wants_hand and hand_landmarker is not None) else (shared_dets or [])
                 t_classes = resolve_query_target_classes(rule.watch_query)
+                watcher_ocr_text = ""
+                if ocr.is_ready and (now_wall - last_watcher_ocr_wall) >= 1.5:
+                    last_watcher_ocr_wall = now_wall
+                    watcher_ocr_text = ocr.extract_text(frame)
                 matched, conf, reason, m_dets = evaluate_watch_match(
                     frame_bgr=frame,
                     detections=w_dets,
                     watch_query=rule.watch_query,
                     target_classes=t_classes,
+                    ocr_text=watcher_ocr_text,
                     min_confidence=rule.min_confidence,
                 )
                 session.watcher_streak = (session.watcher_streak + 1) if matched else 0
@@ -587,17 +635,31 @@ def run_vision_pipeline_session(
                 }
                 push_telemetry(payload)
     finally:
-        if session.biometric_tracker is not None and session.endpoints is not None:
+        lip_summary = session.get_lip_transcript_summary() if session.lip_decoder is not None else None
+        if stream_hub is not None:
+            stopped_ev: dict[str, Any] = {
+                "event": "session_stopped",
+                "monitorId": session.feed_id,
+                "mode": "vision_pipeline",
+                "status": "stopped",
+            }
+            if lip_summary is not None:
+                stopped_ev.update(lip_summary)
+            stream_hub.publish(session.feed_id, "session_stopped", stopped_ev)
+        if session.endpoints is not None and (session.biometric_tracker is not None or lip_summary is not None):
             try:
-                summary = session.biometric_tracker.build_session_summary(latest_t_s)
+                stop_payload: dict[str, Any] = {
+                    "monitorId": session.feed_id,
+                    "mode": "vision_pipeline",
+                    "status": "stopped",
+                }
+                if session.biometric_tracker is not None:
+                    stop_payload["sessionSummary"] = session.biometric_tracker.build_session_summary(latest_t_s)
+                if lip_summary is not None:
+                    stop_payload.update(lip_summary)
                 req = urllib_request.Request(
                     session.endpoints["telemetryPushUrl"],
-                    data=json.dumps({
-                        "monitorId": session.feed_id,
-                        "mode": "vision_pipeline",
-                        "status": "stopped",
-                        "sessionSummary": summary,
-                    }).encode("utf-8"),
+                    data=json.dumps(stop_payload).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )

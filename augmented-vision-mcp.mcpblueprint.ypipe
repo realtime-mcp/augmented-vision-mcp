@@ -5,16 +5,15 @@ metadata:
   namespace: "vision"
 spec:
   displayName: "Augmented Vision MCP (Multi-Layer Sensing & CCTV)"
-  description: "100% local real-time computer vision MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading, people/vehicle tripwire counting, Screen Co-Pilot, CCTV & visual trigger alerts over SSE."
+  description: "100% local in-memory real-time computer vision research prototype MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading (non-commercial research model opt-in), people/vehicle tripwire counting, Screen Co-Pilot, CCTV & visual trigger alerts over SSE. GDPR Art. 9 & EU AI Act Art. 5(1)(f) compliant."
   source: "https://github.com/realtime-mcp/augmented-vision-mcp"
   configurationSchema: null
   mcpConfig:
     type: "stdio"
-    command: "uv"
+    command: "uvx"
     args:
-      - "run"
-      - "--directory"
-      - "/data/gits/augmented-vision-mcp"
+      - "--from"
+      - "git+https://github.com/realtime-mcp/augmented-vision-mcp.git"
       - "augmented-vision-mcp"
     env:
       STREAM_VIEWER_MODE: "ypipe"
@@ -29,10 +28,10 @@ spec:
       action: |
         Open my video feed with the biometrics layer to monitor heart rate and stress in real time.
     - id: "augmented-vision-lip-reading"
-      title: "Live Lip Reading + Steered LLM Subtitles"
-      label: "Open video feed with real-time lip reading and steered LLM subtitle decoding"
+      title: "Live Lip Reading (Research Prototype)"
+      label: "Open video feed with real-time ONNX lip reading and live transcript collection"
       action: |
-        Open my video feed with the lip_reading layer to decode spoken words in real time.
+        Open my video feed with the lip_reading layer to collect spoken words in real time.
     - id: "augmented-vision-counter-tripwire"
       title: "People & Vehicle Counter (+ Drawable Tripwire)"
       label: "Track people and vehicles with persistent IDs and directional IN/OUT tripwire"
@@ -68,16 +67,15 @@ spec:
         - "session_stopped"
   applets:
     - id: "lip-decoder"
-      displayName: "Live Lip-Reading Steered LLM Subtitle Decoder"
-      description: "Multi-instance per-feed Applet consuming lip_candidates over SSE and decoding subtitles via local LLM logit_bias."
+      displayName: "Live Lip-Reading Transcript Applet (Research Prototype)"
+      description: "Multi-instance per-feed Applet consuming lip_candidates over SSE and collecting ONNX top-1 lip-reading transcripts live (optional LLM rescoring via LIP_APPLET_LLM_ENABLED=true)."
       isolation: "PER_USER"
       lifecycle: "BROWSER_BOUND"
       runtime:
-        command: "uv"
+        command: "uvx"
         args:
-          - "run"
-          - "--directory"
-          - "/data/gits/augmented-vision-mcp"
+          - "--from"
+          - "git+https://github.com/realtime-mcp/augmented-vision-mcp.git"
           - "augmented-vision-lip-applet"
         env:
           PYTHONUNBUFFERED: "1"
@@ -118,11 +116,10 @@ spec:
       isolation: "PER_USER"
       lifecycle: "BROWSER_BOUND"
       runtime:
-        command: "uv"
+        command: "uvx"
         args:
-          - "run"
-          - "--directory"
-          - "/data/gits/augmented-vision-mcp"
+          - "--from"
+          - "git+https://github.com/realtime-mcp/augmented-vision-mcp.git"
           - "augmented-vision-screen-copilot-applet"
         env:
           PYTHONUNBUFFERED: "1"

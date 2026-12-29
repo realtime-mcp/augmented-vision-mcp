@@ -547,7 +547,12 @@ class LipAppletRuntime:
         applet_token: str | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
+        llm_enabled: bool | None = None,
     ) -> None:
+        # By default in live runtime (when decoder is not explicitly injected), collect ONNX top-1
+        # most-likely sentences directly without triggering the LLM on every utterance.
+        env_llm = os.environ.get("LIP_APPLET_LLM_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+        self.llm_enabled = bool(llm_enabled) if llm_enabled is not None else (decoder is not None or env_llm)
         self.decoder = decoder or SteeredLipDecoder()
         self.applet_token = (
             applet_token if applet_token is not None else os.environ.get("YPIPE_APPLET_TOKEN", "").strip()
@@ -653,7 +658,57 @@ class LipAppletRuntime:
                 "llmTriggered": False,
             }
 
-        # Buffer words before triggering the LLM:
+        # Collect ONNX's most likely sentence directly when LLM rescoring is disabled (default).
+        most_likely = raw_top1
+        if hypotheses and isinstance(hypotheses[0], dict) and str(hypotheses[0].get("text") or "").strip():
+            most_likely = str(hypotheses[0]["text"]).strip()
+
+        if not self.llm_enabled:
+            with self._lock:
+                if is_final and most_likely:
+                    self._committed_lines.append(most_likely)
+                    self._raw_history.append(
+                        {
+                            "utteranceId": lattice.get("utteranceId") or "utt",
+                            "rawText": raw_top1 or most_likely,
+                            "llmText": most_likely,
+                            "frameCount": lattice.get("frameCount"),
+                            "durationSec": lattice.get("durationSec"),
+                        }
+                    )
+                committed_text = " ".join(self._committed_lines)
+                raw_history = list(self._raw_history)
+            subtitle_event = {
+                "event": "subtitle",
+                "monitorId": lattice.get("monitorId") or self._bound_monitor_id,
+                "trackId": lattice.get("trackId") or "P1",
+                "personLabel": lattice.get("personLabel") or lattice.get("trackId") or "P1",
+                "utteranceId": lattice.get("utteranceId") or "utt_001",
+                "backend": lattice.get("backend") or "mediapipe_viseme_lattice",
+                "isFinal": is_final,
+                "frameCount": lattice.get("frameCount"),
+                "durationSec": lattice.get("durationSec"),
+                "draftText": "" if is_final else most_likely,
+                "committedText": committed_text,
+                "latestSentence": most_likely,
+                "rawTop1Text": raw_top1 or most_likely,
+                "rawHistory": raw_history,
+                "hypotheses": hypotheses,
+                "slots": slots,
+                "modelUsed": None,
+                "rescoringMode": "onnx_top1_direct",
+                "steeringApplied": False,
+                "grammarConstrained": False,
+                "biasedTokenCount": 0,
+                "fallback": None,
+                "latencyMs": 0,
+                "llmTriggered": False,
+                "buffering": False,
+            }
+            self.broadcast_subtitle(subtitle_event)
+            return subtitle_event
+
+        # Buffer words before triggering the LLM (when LIP_APPLET_LLM_ENABLED=true):
         # - Always run LLM on isFinal (pause / end of utterance)
         # - During live speech, only run LLM once >= 3 word slots are buffered AND >= 1.2s since last LLM call
         # - Between LLM triggers, stream raw ONNX words immediately with zero LLM lag!
