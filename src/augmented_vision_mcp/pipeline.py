@@ -1,0 +1,519 @@
+"""Additive-Layer Multi-Feed VideoSessionPipeline for augmented-vision-mcp (Apache-2.0).
+
+Decodes each video feed (Webcam, Screen, Part of Screen, CCTV RTSP, or video file) **once**
+per frame, shares MediaPipe/detector perception across all active layers, composites one
+clean `overlay.mjpg`, and fans out typed SSE/NDJSON/CloudEvents via TelemetryStreamHub.
+
+Supported additive vision layers:
+- `biometrics`: Multi-person rPPG heart rate, HRV, stress, blinks, gaze, posture
+- `lip_reading`: Aligned 88x88 mouth ROI + CTC ONNX VSR (opt-in) -> `lip_candidates` SSE
+- `object_counter`: YOLOX ONNX / OpenCV MOG2 + ByteTrack + drawable `IN/OUT` tripwire
+- `screen_copilot`: Structural change detection + RapidOCR -> `screen_change` SSE
+- `visual_watcher`: Natural-language open-vocab + MediaPipe HandLandmarker -> `visual_trigger`
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import json
+import logging
+import secrets
+import threading
+import time
+from typing import Any
+from urllib import request as urllib_request
+
+import numpy as np
+
+from augmented_vision_mcp.biometric_sentinel import (
+    FACE_LANDMARKER_URL,
+    LatestFrameGrabber,
+    _ensure_mediapipe_model,
+    apply_normalized_crop_bgr,
+)
+from augmented_vision_mcp.lip_reading import (
+    LipReadingLatticeDecoder,
+    _draw_lip_hud,
+    extract_mouth_observation_from_landmarks,
+)
+from augmented_vision_mcp.object_counter import (
+    DEFAULT_COUNT_CLASSES,
+    OpenCvMotionBlobDetector,
+    OptionalYoloxOnnxDetector,
+    SimpleByteTracker,
+    _draw_counter_hud,
+)
+from augmented_vision_mcp.rppg_opencv import _open_opencv_capture, resolve_video_capture_target
+from augmented_vision_mcp.screen_copilot import (
+    OptionalRapidOcr,
+    _compute_ocr_delta,
+    _draw_copilot_hud,
+    compute_structural_change,
+)
+from augmented_vision_mcp.telemetry_stream import TelemetryStreamHub
+from augmented_vision_mcp.visual_watcher import (
+    VisualWatchRule,
+    _create_hand_landmarker,
+    _detect_hands_in_frame,
+    _draw_watcher_hud,
+    evaluate_watch_match,
+    query_wants_hand_detection,
+    resolve_query_target_classes,
+)
+
+logger = logging.getLogger("augmented_vision_mcp.pipeline")
+
+SUPPORTED_VISION_LAYERS: frozenset[str] = frozenset(
+    {"biometrics", "lip_reading", "object_counter", "screen_copilot", "visual_watcher"}
+)
+
+
+def _create_video_face_landmarker(max_people: int = 4) -> tuple[Any | None, Any | None]:
+    try:
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions, vision
+
+        model_path = _ensure_mediapipe_model("face_landmarker.task", FACE_LANDMARKER_URL)
+        if model_path is None:
+            return None, None
+        opts = vision.FaceLandmarkerOptions(
+            base_options=BaseOptions(model_asset_path=str(model_path)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=max(1, min(6, int(max_people))),
+            output_face_blendshapes=False,
+            output_facial_transformation_matrixes=False,
+            min_face_detection_confidence=0.35,
+            min_face_presence_confidence=0.35,
+        )
+        return vision.FaceLandmarker.create_from_options(opts), mp
+    except Exception as exc:
+        logger.warning("FaceLandmarker unavailable in VideoSessionPipeline: %s", exc)
+        return None, None
+
+
+@dataclass
+class VisionFeedSession:
+    feed_id: str
+    stream_url: str
+    label: str
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    layers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    crop_region: tuple[float, float, float, float] | None = None
+    endpoints: dict[str, str] | None = None
+    local_viewer: Any | None = None
+    writer_epoch: int = 1
+    started_at: float = field(default_factory=time.time)
+
+    # Layer runtimes (initialized lazily when layer is added)
+    lip_decoder: LipReadingLatticeDecoder | None = None
+    counter_tracker: SimpleByteTracker | None = None
+    counter_classes: set[str] = field(default_factory=lambda: set(DEFAULT_COUNT_CLASSES))
+    watcher_rule: VisualWatchRule | None = None
+    watcher_streak: int = 0
+    watcher_last_trigger_wall: float = -1e9
+    watcher_triggers_fired: int = 0
+    copilot_prev_gray: np.ndarray | None = None
+    copilot_prev_ocr: str = ""
+    copilot_last_emit_wall: float = 0.0
+    copilot_events: int = 0
+    person_tags: dict[str, str] = field(default_factory=dict)
+    latest_snapshot: dict[str, Any] = field(default_factory=dict)
+
+    def active_layer_names(self) -> list[str]:
+        with self.lock:
+            return list(self.layers.keys())
+
+    def add_layer(self, layer_name: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+        lname = (layer_name or "").strip().lower()
+        if lname not in SUPPORTED_VISION_LAYERS:
+            raise ValueError(f"Unsupported vision layer '{layer_name}'. Valid: {sorted(SUPPORTED_VISION_LAYERS)}")
+        cfg = dict(config or {})
+        with self.lock:
+            self.layers[lname] = cfg
+            if lname == "lip_reading":
+                if self.lip_decoder is None:
+                    self.lip_decoder = LipReadingLatticeDecoder(
+                        monitor_id=self.feed_id,
+                        vocabulary=cfg.get("vocabulary") or [],
+                        cooldown_ms=int(cfg.get("cooldown_ms", 350)),
+                    )
+                elif cfg.get("vocabulary"):
+                    self.lip_decoder.set_vocabulary(cfg["vocabulary"])
+            elif lname == "object_counter":
+                tw = cfg.get("tripwire")
+                parsed_tw = None
+                if isinstance(tw, dict) and all(k in tw for k in ("x1", "y1", "x2", "y2")):
+                    parsed_tw = (float(tw["x1"]), float(tw["y1"]), float(tw["x2"]), float(tw["y2"]))
+                if self.counter_tracker is None:
+                    self.counter_tracker = SimpleByteTracker(tripwire=parsed_tw)
+                elif parsed_tw is not None:
+                    self.counter_tracker.set_tripwire(parsed_tw)
+                if cfg.get("classes"):
+                    self.counter_classes = {str(c).strip().lower() for c in cfg["classes"] if str(c or "").strip()}
+            elif lname == "visual_watcher":
+                self.watcher_rule = VisualWatchRule(
+                    watch_query=str(cfg.get("watch_query") or "person"),
+                    action_prompt=str(cfg.get("action_prompt") or ""),
+                    auto_run_prompt=bool(cfg.get("auto_run_prompt", False)),
+                    cooldown_s=float(cfg.get("cooldown_s", 30.0)),
+                    confirm_frames=int(cfg.get("confirm_frames", 3)),
+                    min_confidence=float(cfg.get("min_confidence", 0.40)),
+                )
+                self.watcher_streak = 0
+            elif lname == "screen_copilot":
+                self.copilot_prev_gray = None
+                self.copilot_prev_ocr = ""
+        return {"feedId": self.feed_id, "layer": lname, "activeLayers": self.active_layer_names(), "config": cfg}
+
+    def remove_layer(self, layer_name: str) -> dict[str, Any]:
+        lname = (layer_name or "").strip().lower()
+        with self.lock:
+            removed = self.layers.pop(lname, None) is not None
+        return {"feedId": self.feed_id, "layer": lname, "removed": removed, "activeLayers": self.active_layer_names()}
+
+    def configure_layer(self, layer_name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        lname = (layer_name or "").strip().lower()
+        cfg = dict(patch or {})
+        with self.lock:
+            if "crop_region" in cfg:
+                cr = cfg["crop_region"]
+                if cr is None or cfg.get("reset"):
+                    self.crop_region = None
+                elif isinstance(cr, dict):
+                    cx = max(0.0, min(0.95, float(cr.get("x", 0.0))))
+                    cy = max(0.0, min(0.95, float(cr.get("y", 0.0))))
+                    cw = max(0.05, min(1.0 - cx, float(cr.get("width", 1.0))))
+                    ch = max(0.05, min(1.0 - cy, float(cr.get("height", 1.0))))
+                    self.crop_region = None if (cx <= 0.001 and cy <= 0.001 and cw >= 0.999 and ch >= 0.999) else (cx, cy, cw, ch)
+            if lname in self.layers:
+                self.layers[lname].update(cfg)
+            if lname == "object_counter" and self.counter_tracker is not None:
+                if cfg.get("clear_tripwire"):
+                    self.counter_tracker.set_tripwire(None)
+                elif isinstance(cfg.get("tripwire"), dict):
+                    tw = cfg["tripwire"]
+                    self.counter_tracker.set_tripwire((float(tw["x1"]), float(tw["y1"]), float(tw["x2"]), float(tw["y2"])))
+            if lname == "lip_reading" and self.lip_decoder is not None and isinstance(cfg.get("vocabulary"), list):
+                self.lip_decoder.set_vocabulary(cfg["vocabulary"])
+            if lname == "biometrics" and cfg.get("track_id") and cfg.get("name"):
+                self.person_tags[str(cfg["track_id"])] = str(cfg["name"])
+            if lname == "visual_watcher" and self.watcher_rule is not None:
+                if cfg.get("watch_query"):
+                    self.watcher_rule.watch_query = str(cfg["watch_query"])
+                if "action_prompt" in cfg:
+                    self.watcher_rule.action_prompt = str(cfg["action_prompt"] or "")
+                if "auto_run_prompt" in cfg:
+                    self.watcher_rule.auto_run_prompt = bool(cfg["auto_run_prompt"])
+        return {"feedId": self.feed_id, "layer": lname, "activeLayers": self.active_layer_names(), "cropRegion": self.crop_region}
+
+    def applet_hints(self, stream_hub: TelemetryStreamHub | None) -> list[dict[str, Any]]:
+        hints: list[dict[str, Any]] = []
+        if stream_hub is None:
+            return hints
+        sse_url = stream_hub.endpoints(self.feed_id)["sseUrl"]
+        active = self.active_layer_names()
+        if "lip_reading" in active:
+            hints.append(
+                {
+                    "integrationId": "augmented-vision-mcp",
+                    "appletId": "lip-decoder",
+                    "slot": "video_footer",
+                    "monitorId": self.feed_id,
+                    "upstreamSseUrl": sse_url,
+                }
+            )
+        if "screen_copilot" in active:
+            hints.append(
+                {
+                    "integrationId": "augmented-vision-mcp",
+                    "appletId": "screen-copilot",
+                    "slot": "video_footer",
+                    "monitorId": self.feed_id,
+                    "upstreamSseUrl": sse_url,
+                }
+            )
+        return hints
+
+
+def run_vision_pipeline_session(
+    session: VisionFeedSession,
+    stream_hub: TelemetryStreamHub | None,
+    overlay_interval_ms: int = 65,
+) -> None:
+    """Single-decode multi-layer real-time processing loop for one VisionFeedSession."""
+    import cv2
+
+    target = resolve_video_capture_target(session.stream_url)
+    cap = _open_opencv_capture(target)
+    grabber = LatestFrameGrabber(cap, session.stop_event)
+
+    face_landmarker: Any | None = None
+    face_mp: Any | None = None
+    hand_landmarker: Any | None = None
+    hand_mp: Any | None = None
+    onnx_det = OptionalYoloxOnnxDetector()
+    motion_det = OpenCvMotionBlobDetector()
+    ocr = OptionalRapidOcr()
+
+    opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+    overlay_s = max(0.04, float(overlay_interval_ms) / 1000.0)
+    last_grab_seq = 0
+    last_overlay_wall = 0.0
+    last_telem_wall = 0.0
+    overlay_seq = 0
+    last_ts_ms = -1
+    no_frame_timeouts = 0
+    latest_lip_event: dict[str, Any] | None = None
+
+    def push_telemetry(payload: dict[str, Any]) -> None:
+        session.latest_snapshot = payload
+        if session.endpoints is None or session.stop_event.is_set():
+            return
+        try:
+            req = urllib_request.Request(
+                session.endpoints["telemetryPushUrl"],
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=1.5) as resp:
+                if resp.status == 410:
+                    session.stop_event.set()
+        except Exception:
+            pass
+
+    def push_overlay(jpeg_bytes: bytes, seq_num: int) -> None:
+        if stream_hub is not None:
+            stream_hub.publish_video_frame(session.feed_id, jpeg_bytes)
+        if session.endpoints is None or session.stop_event.is_set():
+            return
+        try:
+            req = urllib_request.Request(
+                session.endpoints["overlayPushUrl"],
+                data=jpeg_bytes,
+                headers={
+                    "Content-Type": "image/jpeg",
+                    "X-Writer-Epoch": str(session.writer_epoch),
+                    "X-Frame-Seq": str(seq_num),
+                },
+                method="POST",
+            )
+            with opener.open(req, timeout=1.5) as resp:
+                if resp.status in (409, 410):
+                    session.stop_event.set()
+        except Exception:
+            pass
+
+    try:
+        # Initial telemetry push so frontend switches to overlay.mjpg immediately
+        push_telemetry(
+            {
+                "monitorId": session.feed_id,
+                "mode": "vision_pipeline",
+                "status": "streaming",
+                "activeLayers": session.active_layer_names(),
+                "outboundStream": stream_hub.endpoints(session.feed_id) if stream_hub else None,
+                "appletHints": session.applet_hints(stream_hub),
+            }
+        )
+
+        while not session.stop_event.is_set():
+            seq, t_s, frame, eof = grabber.wait_latest(last_grab_seq, timeout_s=1.0)
+            if frame is None:
+                no_frame_timeouts += 1
+                if eof or no_frame_timeouts >= 12:
+                    break
+                continue
+            no_frame_timeouts = 0
+            last_grab_seq = seq
+
+            with session.lock:
+                active = dict(session.layers)
+                crop = session.crop_region
+            if crop is not None:
+                frame = apply_normalized_crop_bgr(frame, crop)
+
+            h, w = frame.shape[:2]
+            canvas = frame.copy()
+            now_wall = time.monotonic()
+            telem_delta: dict[str, Any] = {}
+
+            # Shared FaceLandmarker when biometrics or lip_reading is active
+            face_lms_list: list[Any] = []
+            if "biometrics" in active or "lip_reading" in active:
+                if face_landmarker is None:
+                    face_landmarker, face_mp = _create_video_face_landmarker(max_people=4)
+                if face_landmarker is not None and face_mp is not None:
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    mp_img = face_mp.Image(image_format=face_mp.ImageFormat.SRGB, data=rgb)
+                    ts_ms = max(last_ts_ms + 1, int(round(t_s * 1000.0)))
+                    last_ts_ms = ts_ms
+                    res = face_landmarker.detect_for_video(mp_img, ts_ms)
+                    if res and res.face_landmarks:
+                        face_lms_list = sorted(res.face_landmarks, key=lambda lms: float(lms[1].x))
+
+            # Layer: biometrics (lightweight face HUD + person count)
+            if "biometrics" in active:
+                participants = []
+                for idx, lms in enumerate(face_lms_list, start=1):
+                    tid = f"P{idx}"
+                    tag = session.person_tags.get(tid, tid)
+                    xs = [float(lm.x) * w for lm in lms]
+                    ys = [float(lm.y) * h for lm in lms]
+                    x1, y1, x2, y2 = int(max(0, min(xs))), int(max(0, min(ys))), int(min(w, max(xs))), int(min(h, max(ys)))
+                    cv2.rectangle(canvas, (x1, y1), (x2, y2), (80, 235, 160), 2)
+                    cv2.putText(canvas, tag, (x1, max(16, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 235, 160), 2, cv2.LINE_AA)
+                    participants.append({"track_id": tid, "tag": tag, "face_detected": True})
+                telem_delta["participants"] = participants
+                telem_delta["participantCount"] = len(participants)
+
+            # Layer: lip_reading
+            if "lip_reading" in active and session.lip_decoder is not None:
+                obs_list = []
+                for idx, lms in enumerate(face_lms_list, start=1):
+                    tid = f"P{idx}"
+                    tag = session.person_tags.get(tid, tid)
+                    obs = extract_mouth_observation_from_landmarks(frame, lms, track_id=tid, t_s=t_s, person_label=tag)
+                    if obs is not None:
+                        obs_list.append(obs)
+                        ev = session.lip_decoder.update(obs)
+                        if ev is not None:
+                            latest_lip_event = ev
+                            if stream_hub is not None:
+                                stream_hub.publish(session.feed_id, "lip_candidates", ev)
+                            telem_delta["lipCandidates"] = ev
+                canvas = _draw_lip_hud(canvas, obs_list, latest_lip_event)
+
+            # Shared detector for object_counter / visual_watcher
+            shared_dets = None
+            if "object_counter" in active or "visual_watcher" in active:
+                shared_dets = (
+                    onnx_det.detect(frame) if onnx_det.is_ready else motion_det.detect(frame, target_classes=session.counter_classes)
+                )
+
+            # Layer: object_counter
+            if "object_counter" in active and session.counter_tracker is not None:
+                cls_filter = session.counter_classes
+                dets_c = [d for d in (shared_dets or []) if not cls_filter or d.label in cls_filter]
+                snap = session.counter_tracker.update(dets_c, t_s=t_s, frame_w=w, frame_h=h)
+                canvas = _draw_counter_hud(canvas, snap, "yolox_onnx" if onnx_det.is_ready else "opencv_mog2")
+                public_snap = {k: v for k, v in snap.items() if not k.startswith("_")}
+                telem_delta["objectCounts"] = public_snap
+                if snap.get("newCrossings") and stream_hub is not None:
+                    stream_hub.publish(session.feed_id, "object_counts", public_snap)
+
+            # Layer: screen_copilot
+            if "screen_copilot" in active:
+                cfg_sc = active["screen_copilot"]
+                thresh = float(cfg_sc.get("change_threshold", 0.05))
+                min_int_s = max(0.4, float(cfg_sc.get("min_interval_ms", 1500)) / 1000.0)
+                instruction = str(cfg_sc.get("instruction") or "Summarize notable changes or errors.")
+                score, cur_gray, boxes = compute_structural_change(session.copilot_prev_gray, frame)
+                if (session.copilot_prev_gray is None or score >= thresh) and (now_wall - session.copilot_last_emit_wall) >= min_int_s:
+                    session.copilot_prev_gray = cur_gray
+                    session.copilot_last_emit_wall = now_wall
+                    session.copilot_events += 1
+                    ocr_txt = ocr.extract_text(frame) if ocr.is_ready else ""
+                    ocr_delta = _compute_ocr_delta(session.copilot_prev_ocr, ocr_txt) if ocr_txt else ""
+                    if ocr_txt:
+                        session.copilot_prev_ocr = ocr_txt
+                    ev_sc = {
+                        "event": "screen_change",
+                        "monitorId": session.feed_id,
+                        "mode": "screen_copilot",
+                        "seq": session.copilot_events,
+                        "t_s": round(t_s, 2),
+                        "changeScore": score,
+                        "changedRegionCount": len(boxes),
+                        "changedRegions": [list(b) for b in boxes],
+                        "ocrEnabled": ocr.is_ready,
+                        "ocrText": ocr_txt,
+                        "ocrDelta": ocr_delta,
+                        "instruction": instruction,
+                    }
+                    if stream_hub is not None:
+                        stream_hub.publish(session.feed_id, "screen_change", ev_sc)
+                    telem_delta["screenChange"] = ev_sc
+                canvas = _draw_copilot_hud(canvas, score, boxes, instruction, session.copilot_events)
+
+            # Layer: visual_watcher
+            if "visual_watcher" in active and session.watcher_rule is not None:
+                rule = session.watcher_rule
+                wants_hand = query_wants_hand_detection(rule.watch_query)
+                if wants_hand and hand_landmarker is None:
+                    hand_landmarker, hand_mp = _create_hand_landmarker(max_hands=2)
+                w_dets = _detect_hands_in_frame(frame, hand_landmarker, hand_mp) if (wants_hand and hand_landmarker is not None) else (shared_dets or [])
+                t_classes = resolve_query_target_classes(rule.watch_query)
+                matched, conf, reason, m_dets = evaluate_watch_match(
+                    frame_bgr=frame,
+                    detections=w_dets,
+                    watch_query=rule.watch_query,
+                    target_classes=t_classes,
+                    min_confidence=rule.min_confidence,
+                )
+                session.watcher_streak = (session.watcher_streak + 1) if matched else 0
+                if session.watcher_streak >= max(1, rule.confirm_frames) and (now_wall - session.watcher_last_trigger_wall) >= max(2.0, rule.cooldown_s):
+                    session.watcher_last_trigger_wall = now_wall
+                    session.watcher_streak = 0
+                    session.watcher_triggers_fired += 1
+                    ok_snap, snap_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                    snap_b64 = base64.b64encode(snap_buf.tobytes()).decode("ascii") if ok_snap else ""
+                    prompt = rule.action_prompt.strip() or f"Visual alert triggered for '{rule.watch_query}': {reason}."
+                    trig = {
+                        "event": "visual_trigger",
+                        "monitorId": session.feed_id,
+                        "mode": "visual_watcher",
+                        "triggerSeq": session.watcher_triggers_fired,
+                        "watchQuery": rule.watch_query,
+                        "confidence": round(conf, 3),
+                        "reason": reason,
+                        "actionPrompt": prompt,
+                        "autoRunPrompt": bool(rule.auto_run_prompt),
+                        "snapshotBase64": snap_b64,
+                        "t_s": round(t_s, 2),
+                    }
+                    if stream_hub is not None:
+                        stream_hub.publish(session.feed_id, "visual_trigger", trig)
+                        stream_hub.publish(session.feed_id, "alert", trig)
+                    telem_delta["visualTrigger"] = trig
+                canvas = _draw_watcher_hud(canvas, rule, m_dets, session.watcher_streak, session.watcher_triggers_fired, reason)
+
+            if (now_wall - last_overlay_wall) >= overlay_s:
+                last_overlay_wall = now_wall
+                overlay_seq += 1
+                ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                if ok_enc:
+                    push_overlay(buf.tobytes(), overlay_seq)
+
+            if telem_delta.get("visualTrigger") or (now_wall - last_telem_wall) >= 1.0:
+                last_telem_wall = now_wall
+                payload = {
+                    "monitorId": session.feed_id,
+                    "mode": "vision_pipeline",
+                    "status": "streaming",
+                    "label": session.label,
+                    "activeLayers": session.active_layer_names(),
+                    "outboundStream": stream_hub.endpoints(session.feed_id) if stream_hub else None,
+                    "appletHints": session.applet_hints(stream_hub),
+                    **telem_delta,
+                }
+                push_telemetry(payload)
+    finally:
+        session.stop_event.set()
+        grabber.close_and_release()
+        if face_landmarker is not None:
+            try:
+                face_landmarker.close()
+            except Exception:
+                pass
+        if hand_landmarker is not None:
+            try:
+                hand_landmarker.close()
+            except Exception:
+                pass
+        if stream_hub is not None:
+            stream_hub.unregister_monitor(session.feed_id)
+        if session.local_viewer is not None:
+            session.local_viewer.stop()

@@ -1,0 +1,476 @@
+"""augmented-vision-mcp — 100% Local Real-Time Computer Vision & Multi-Layer Sensing MCP Server (Apache-2.0).
+
+Clean, disjunct additive-layer MCP server for YPipe, Claude Desktop & Cursor:
+- Multi-feed support (Webcam, Screen, Part of Screen, CCTV RTSP, Video File)
+- Composable additive layers on any open feed (`biometrics`, `lip_reading`, `object_counter`,
+  `screen_copilot`, `visual_watcher`)
+- On-premise SQLite Vector DB opt-in facial recognition & cross-camera sighting history
+- Multi-instance browser-bound MCP Apps & reactive Applets (`lip-decoder`, `screen-copilot`)
+- Outbound `TelemetryStreamHub` (SSE, NDJSON, CloudEvents v1.0, `/video.mjpg`)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import sys
+import threading
+from typing import Annotated, Any
+
+import anyio
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from augmented_vision_mcp.face_vector_store import FaceVectorStore
+from augmented_vision_mcp.lip_reading import (
+    download_research_vsr_model,
+    extract_lip_reading_candidates_from_video,
+)
+from augmented_vision_mcp.lip_subtitles_app import (
+    LIP_SUBTITLES_APP_URI,
+    MCP_APP_MIME_TYPE,
+    build_lip_subtitles_mcp_app_html,
+)
+from augmented_vision_mcp.local_web_viewer import LocalWebStreamRelay
+from augmented_vision_mcp.pipeline import (
+    SUPPORTED_VISION_LAYERS,
+    VisionFeedSession,
+    run_vision_pipeline_session,
+)
+from augmented_vision_mcp.rppg_opencv import analyze_scene_window_opencv, measure_stream_rppg_opencv
+from augmented_vision_mcp.screen_copilot_app import (
+    SCREEN_COPILOT_APP_URI,
+    build_screen_copilot_mcp_app_html,
+)
+from augmented_vision_mcp.telemetry_stream import get_telemetry_stream_hub
+
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("augmented_vision_mcp")
+
+mcp = FastMCP("augmented-vision-mcp")
+
+VideoStreamUri = Annotated[
+    str,
+    Field(
+        description=(
+            "Live video stream URI (YPipe browser relay /v1/chat/streams/.../raw.mjpg, "
+            "CCTV RTSP rtsp://..., HTTP MJPEG, or local video file path)."
+        ),
+        json_schema_extra={
+            "format": "uri",
+            "x-media-stream": "video",
+            "x-media-accept": ["video/x-motion-jpeg", "video/mp4", "video/webm"],
+        },
+    ),
+]
+
+
+def get_stream_viewer_mode() -> str:
+    raw = os.environ.get("STREAM_VIEWER_MODE", "web").strip().lower()
+    return raw if raw in ("ypipe", "web", "off") else "web"
+
+
+def _derive_ypipe_stream_endpoints(stream_url: str) -> dict[str, str] | None:
+    cleaned = (stream_url or "").strip()
+    if "/v1/chat/streams/" not in cleaned or not cleaned.endswith("/raw.mjpg"):
+        return None
+    base_url = os.environ.get("YPIPE_COORDINATOR_URL", "http://127.0.0.1:12000").strip().rstrip("/")
+    prefix = cleaned[: -len("/raw.mjpg")]
+    rel_prefix = prefix[prefix.index("/v1/chat/streams/") :] if "/v1/chat/streams/" in prefix else prefix
+    abs_prefix = prefix if prefix.startswith(("http://", "https://")) else f"{base_url}{rel_prefix}"
+    return {
+        "overlayPushUrl": f"{abs_prefix}/overlay",
+        "telemetryPushUrl": f"{abs_prefix}/telemetry",
+        "liveOverlayStreamUri": f"{rel_prefix}/overlay.mjpg",
+        "liveTelemetrySseUri": f"{rel_prefix}/events",
+        "stopStreamUri": rel_prefix,
+    }
+
+
+_feeds_lock = threading.Lock()
+_feeds: dict[str, VisionFeedSession] = {}
+_vector_store = FaceVectorStore()
+
+
+def _get_feed(feed_id: str | None = None) -> VisionFeedSession | None:
+    with _feeds_lock:
+        if feed_id and feed_id.strip():
+            s = _feeds.get(feed_id.strip())
+            return s if (s is not None and not s.stop_event.is_set()) else None
+        for s in reversed(list(_feeds.values())):
+            if not s.stop_event.is_set():
+                return s
+    return None
+
+
+def _open_video_feed_impl(
+    stream_url: str,
+    label: str = "",
+    layers: list[str] | None = None,
+    layer_configs: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    feed_id = f"feed_{secrets.token_hex(8)}"
+    stop_evt = threading.Event()
+    hub = get_telemetry_stream_hub()
+    local_viewer = None
+    effective_url = (stream_url or "").strip()
+    endpoints = _derive_ypipe_stream_endpoints(effective_url)
+
+    if not effective_url and get_stream_viewer_mode() == "web":
+        local_viewer = LocalWebStreamRelay(
+            stop_event=stop_evt,
+            mode_label="vision_pipeline",
+            outbound_stream_endpoints=hub.endpoints(feed_id) if hub else None,
+        )
+        endpoints = local_viewer.endpoints()
+        effective_url = endpoints["rawStreamUrl"]
+
+    if not effective_url:
+        return {"status": "error", "error": "stream_url is required when STREAM_VIEWER_MODE is not 'web'."}
+
+    session = VisionFeedSession(
+        feed_id=feed_id,
+        stream_url=effective_url,
+        label=(label or "").strip() or (f"CCTV ({effective_url[:24]})" if effective_url.startswith("rtsp://") else "Live Vision Feed"),
+        stop_event=stop_evt,
+        endpoints=endpoints,
+        local_viewer=local_viewer,
+    )
+
+    init_layers = layers if layers else ["biometrics"]
+    cfgs = layer_configs or {}
+    for lname in init_layers:
+        if str(lname).strip().lower() in SUPPORTED_VISION_LAYERS:
+            session.add_layer(str(lname).strip().lower(), cfgs.get(str(lname).strip().lower()))
+
+    if hub is not None:
+        hub.register_monitor(feed_id, "vision_pipeline", effective_url)
+
+    with _feeds_lock:
+        _feeds[feed_id] = session
+
+    threading.Thread(
+        target=run_vision_pipeline_session,
+        args=(session, hub),
+        name=f"vision-feed-{feed_id}",
+        daemon=True,
+    ).start()
+
+    out_ep = hub.endpoints(feed_id) if hub else None
+    resp: dict[str, Any] = {
+        "feedId": feed_id,
+        "monitorId": feed_id,
+        "label": session.label,
+        "mode": "vision_pipeline",
+        "status": "streaming",
+        "activeLayers": session.active_layer_names(),
+        "streamSource": effective_url,
+        "appletHints": session.applet_hints(hub),
+    }
+    if out_ep is not None:
+        resp["outboundStream"] = out_ep
+    if endpoints is not None:
+        resp["liveOverlayStreamUri"] = endpoints["liveOverlayStreamUri"]
+        resp["liveTelemetrySseUri"] = endpoints["liveTelemetrySseUri"]
+        resp["stopStreamUri"] = endpoints["stopStreamUri"]
+        resp["mimeType"] = "multipart/x-mixed-replace"
+    return resp
+
+
+if get_stream_viewer_mode() == "web":
+    @mcp.tool(
+        description=(
+            "Opens a live multi-layer vision feed (Webcam, Screen, Part of Screen, CCTV RTSP, or Video File) "
+            "with one or more initial additive layers: 'biometrics', 'lip_reading', 'object_counter', "
+            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds."
+        ),
+        annotations=ToolAnnotations(title="Open Multi-Layer Video Feed", readOnlyHint=True),
+    )
+    def open_video_feed(
+        stream_url: Annotated[str, Field(default="", description="Optional video stream URI (RTSP/HTTP/file; leave empty for browser webcam).")] = "",
+        label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
+        layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
+        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
+    ) -> dict[str, Any]:
+        return _open_video_feed_impl(stream_url=stream_url, label=label, layers=layers, layer_configs=layer_configs)
+else:
+    @mcp.tool(
+        description=(
+            "Opens a live multi-layer vision feed (Webcam, Screen, Part of Screen, CCTV RTSP, or Video File) "
+            "with one or more initial additive layers: 'biometrics', 'lip_reading', 'object_counter', "
+            "'screen_copilot', or 'visual_watcher'. Supports multiple concurrent feeds."
+        ),
+        annotations=ToolAnnotations(title="Open Multi-Layer Video Feed", readOnlyHint=True),
+    )
+    def open_video_feed(
+        stream_url: VideoStreamUri,
+        cooldown_ms: Annotated[int, Field(default=350, ge=100, le=30000)] = 350,
+        label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
+        layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
+        layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
+    ) -> dict[str, Any]:
+        _ = cooldown_ms
+        return _open_video_feed_impl(stream_url=stream_url, label=label, layers=layers, layer_configs=layer_configs)
+
+
+@mcp.tool(
+    description=(
+        "Adds an additive analysis layer to an active video feed without restarting the stream. "
+        "Supported layers: 'biometrics', 'lip_reading', 'object_counter', 'screen_copilot', 'visual_watcher'."
+    ),
+    annotations=ToolAnnotations(title="Add Vision Layer to Feed", readOnlyHint=False, idempotentHint=True),
+)
+def add_vision_layer(
+    layer: Annotated[str, Field(description="Layer name: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")],
+    feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
+    config: Annotated[dict[str, Any] | None, Field(default=None, description="Optional layer configuration (e.g. watch_query, tripwire, vocabulary, instruction).")] = None,
+) -> dict[str, Any]:
+    sess = _get_feed(feed_id)
+    if sess is None:
+        return {"status": "error", "error": "No active video feed found. Call open_video_feed first."}
+    res = sess.add_layer(layer, config)
+    hub = get_telemetry_stream_hub()
+    res["appletHints"] = sess.applet_hints(hub)
+    return res
+
+
+@mcp.tool(
+    description="Removes an active analysis layer from a running video feed.",
+    annotations=ToolAnnotations(title="Remove Vision Layer from Feed", readOnlyHint=False, idempotentHint=True),
+)
+def remove_vision_layer(
+    layer: Annotated[str, Field(description="Layer name to remove.")],
+    feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
+) -> dict[str, Any]:
+    sess = _get_feed(feed_id)
+    if sess is None:
+        return {"status": "error", "error": "No active video feed found."}
+    return sess.remove_layer(layer)
+
+
+@mcp.tool(
+    description=(
+        "Configures an active layer or region on a running video feed: crop_region ({x,y,width,height}), "
+        "tripwire ({x1,y1,x2,y2} or clear_tripwire=true), vocabulary (word list), watch_query, action_prompt, or person tags."
+    ),
+    annotations=ToolAnnotations(title="Configure Vision Layer", readOnlyHint=False, idempotentHint=True),
+)
+def configure_vision_layer(
+    layer: Annotated[str, Field(default="biometrics", description="Target layer name.")],
+    patch: Annotated[dict[str, Any], Field(description="Configuration keys to update (crop_region, tripwire, vocabulary, watch_query, action_prompt, etc.).")],
+    feed_id: Annotated[str, Field(default="", description="Target feedId (empty selects the latest active feed).")] = "",
+) -> dict[str, Any]:
+    sess = _get_feed(feed_id)
+    if sess is None:
+        return {"status": "error", "error": "No active video feed found."}
+    return sess.configure_layer(layer, patch)
+
+
+@mcp.tool(
+    description="Returns the latest structured telemetry snapshot (biometrics, counts, lip transcript, alerts, active layers) for a feed.",
+    annotations=ToolAnnotations(title="Get Feed Telemetry Snapshot", readOnlyHint=True, idempotentHint=True),
+)
+def get_feed_snapshot(
+    feed_id: Annotated[str, Field(default="", description="Target feedId (empty returns the latest active feed).")] = "",
+) -> dict[str, Any]:
+    sess = _get_feed(feed_id)
+    if sess is None:
+        return {"status": "no_active_feed"}
+    return {
+        "feedId": sess.feed_id,
+        "label": sess.label,
+        "activeLayers": sess.active_layer_names(),
+        "snapshot": sess.latest_snapshot,
+    }
+
+
+@mcp.tool(
+    description="Lists all currently open video feeds (Webcams, Screens, CCTVs) with their active layers and SSE/NDJSON stream URLs.",
+    annotations=ToolAnnotations(title="List Open Video Feeds", readOnlyHint=True, idempotentHint=True),
+)
+def list_video_feeds() -> dict[str, Any]:
+    hub = get_telemetry_stream_hub()
+    with _feeds_lock:
+        active = [
+            {
+                "feedId": s.feed_id,
+                "label": s.label,
+                "activeLayers": s.active_layer_names(),
+                "streamSource": s.stream_url,
+                "outboundStream": hub.endpoints(s.feed_id) if hub else None,
+            }
+            for s in _feeds.values()
+            if not s.stop_event.is_set()
+        ]
+    return {"feeds": active, "count": len(active)}
+
+
+@mcp.tool(
+    description="Stops and closes an open video feed (or all feeds if feed_id is empty).",
+    annotations=ToolAnnotations(title="Close Video Feed", readOnlyHint=False, idempotentHint=True),
+)
+def close_video_feed(
+    feed_id: Annotated[str, Field(default="", description="Target feedId (empty stops all active feeds).")] = "",
+) -> dict[str, Any]:
+    stopped: list[str] = []
+    with _feeds_lock:
+        targets = (
+            [_feeds[feed_id]] if feed_id and feed_id in _feeds else list(_feeds.values())
+        )
+    for s in targets:
+        if not s.stop_event.is_set():
+            s.stop_event.set()
+            stopped.append(s.feed_id)
+    return {"stoppedFeeds": stopped, "count": len(stopped)}
+
+
+@mcp.tool(
+    description="One-shot batch analysis on a recorded video file/clip for requested layers ('biometrics', 'lip_reading', 'scene').",
+    annotations=ToolAnnotations(title="Analyze Video Clip (Batch)", readOnlyHint=True, idempotentHint=True),
+)
+async def analyze_video_clip(
+    video_url: Annotated[str, Field(description="Local video file path or stream URL.")],
+    layers: Annotated[list[str] | None, Field(default=None, description="Layers to run: biometrics, lip_reading, scene.")] = None,
+    window_ms: Annotated[int, Field(default=7000, ge=1500, le=60000)] = 7000,
+) -> dict[str, Any]:
+    req_layers = [l.strip().lower() for l in (layers or ["scene"]) if l]
+    results: dict[str, Any] = {"videoUrl": video_url, "layers": req_layers}
+    if "scene" in req_layers:
+        results["scene"] = await anyio.to_thread.run_sync(lambda: analyze_scene_window_opencv(video_url))
+    if "biometrics" in req_layers:
+        results["biometrics"] = await anyio.to_thread.run_sync(
+            lambda: measure_stream_rppg_opencv(video_url, window_ms=window_ms)
+        )
+    if "lip_reading" in req_layers:
+        results["lip_reading"] = await anyio.to_thread.run_sync(
+            lambda: extract_lip_reading_candidates_from_video(video_url, window_ms=window_ms)
+        )
+    return results
+
+
+# --- On-Premise Vector DB Opt-In Facial Recognition & Cross-Camera Sightings ---
+@mcp.tool(
+    description="Enrolls an opt-in face embedding profile into the local on-premise SQLite Vector DB (tenant-isolated).",
+    annotations=ToolAnnotations(title="Enroll Opt-In Face Profile (Vector DB)", readOnlyHint=False, idempotentHint=True),
+)
+def enroll_person_profile(
+    name: Annotated[str, Field(description="Display name for the enrolled person.")],
+    embedding: Annotated[list[float], Field(description="Normalized face embedding vector (e.g. 128-D SFace).")],
+    profile_namespace: Annotated[str, Field(default="default", description="Tenant isolation namespace (server-enforced in YPipe).")] = "default",
+    metadata: Annotated[dict[str, Any] | None, Field(default=None, description="Optional non-sensitive metadata (role, notes).")] = None,
+) -> dict[str, Any]:
+    return _vector_store.enroll(namespace=profile_namespace, name=name, embedding=embedding, metadata=metadata)
+
+
+@mcp.tool(
+    description="Lists opt-in enrolled face profiles and optional cross-camera sighting history in the local Vector DB.",
+    annotations=ToolAnnotations(title="List Face Profiles & Sightings (Vector DB)", readOnlyHint=True, idempotentHint=True),
+)
+def list_enrolled_profiles(
+    profile_namespace: Annotated[str, Field(default="default")] = "default",
+    include_sightings_for_name: Annotated[str, Field(default="", description="Optional person name to query cross-camera sighting timestamps.")] = "",
+) -> dict[str, Any]:
+    profiles = _vector_store.list_profiles(profile_namespace)
+    out: dict[str, Any] = {"namespace": profile_namespace, "profiles": profiles, "count": len(profiles)}
+    if include_sightings_for_name.strip():
+        out["sightings"] = _vector_store.query_sightings(namespace=profile_namespace, name=include_sightings_for_name)
+    return out
+
+
+@mcp.tool(
+    description="Permanently deletes an enrolled face profile and its sighting history from the local Vector DB (GDPR right-to-erasure).",
+    annotations=ToolAnnotations(title="Forget Face Profile (Vector DB)", readOnlyHint=False, destructiveHint=True),
+)
+def forget_person_profile(
+    profile_id: Annotated[str, Field(default="")] = "",
+    name: Annotated[str, Field(default="")] = "",
+    profile_namespace: Annotated[str, Field(default="default")] = "default",
+) -> dict[str, Any]:
+    return _vector_store.forget_profile(namespace=profile_namespace, profile_id=profile_id or None, name=name or None)
+
+
+# --- UI Toolbar RPC Shortcuts & Opt-In Research VSR Model ---
+@mcp.tool(
+    description="Sets or clears the sub-screen crop region on an active feed (UI toolbar shortcut).",
+    annotations=ToolAnnotations(title="Set Sub-Screen Analysis Region", readOnlyHint=False, idempotentHint=True),
+)
+def set_analysis_region(
+    x: float = 0.0, y: float = 0.0, width: float = 1.0, height: float = 1.0,
+    reset: bool = False, monitor_id: str = "",
+) -> dict[str, Any]:
+    return configure_vision_layer(
+        layer="biometrics",
+        patch={"crop_region": None if reset else {"x": x, "y": y, "width": width, "height": height}, "reset": reset},
+        feed_id=monitor_id,
+    )
+
+
+@mcp.tool(
+    description="Sets or clears the directional virtual tripwire line on an active feed (UI toolbar shortcut).",
+    annotations=ToolAnnotations(title="Set Virtual Tripwire Line", readOnlyHint=False, idempotentHint=True),
+)
+def set_tripwire_line(
+    monitor_id: str = "", x1: float = 0.1, y1: float = 0.5, x2: float = 0.9, y2: float = 0.5, clear: bool = False,
+) -> dict[str, Any]:
+    return configure_vision_layer(
+        layer="object_counter",
+        patch={"clear_tripwire": clear, "tripwire": {"x1": x1, "y1": y1, "x2": x2, "y2": y2}},
+        feed_id=monitor_id,
+    )
+
+
+@mcp.tool(
+    description="Updates domain vocabulary bias words on an active lip_reading layer (UI applet shortcut).",
+    annotations=ToolAnnotations(title="Set Lip-Reading Vocabulary Hints", readOnlyHint=False, idempotentHint=True),
+)
+def set_lip_reading_vocabulary(words: list[str], monitor_id: str = "") -> dict[str, Any]:
+    return configure_vision_layer(layer="lip_reading", patch={"vocabulary": words}, feed_id=monitor_id)
+
+
+@mcp.tool(
+    description=(
+        "Downloads the optional research-only Auto-AVSR INT8 ONNX lip-reading model (203 MB) ONLY after the user "
+        "explicitly confirms accept_non_commercial_research_only=true."
+    ),
+    annotations=ToolAnnotations(title="Download Research-Only ONNX Lip-Reading Model", readOnlyHint=False, idempotentHint=True),
+)
+async def download_research_lip_reading_model(accept_non_commercial_research_only: bool = False) -> dict[str, Any]:
+    return await anyio.to_thread.run_sync(
+        lambda: download_research_vsr_model(accept_non_commercial_research_only=accept_non_commercial_research_only)
+    )
+
+
+@mcp.resource(
+    LIP_SUBTITLES_APP_URI,
+    name="lip_subtitles_app",
+    title="Lip Reading Subtitles MCP App",
+    description="Interactive SEP-1865 MCP App displaying raw ONNX hypotheses and live steered-LLM subtitles.",
+    mime_type=MCP_APP_MIME_TYPE,
+)
+def read_lip_subtitles_mcp_app() -> str:
+    return build_lip_subtitles_mcp_app_html()
+
+
+@mcp.resource(
+    SCREEN_COPILOT_APP_URI,
+    name="screen_copilot_app",
+    title="Live Screen Co-Pilot MCP App",
+    description="Interactive SEP-1865 MCP App displaying change-triggered Screen Co-Pilot commentary and OCR deltas.",
+    mime_type=MCP_APP_MIME_TYPE,
+)
+def read_screen_copilot_mcp_app() -> str:
+    return build_screen_copilot_mcp_app_html()
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

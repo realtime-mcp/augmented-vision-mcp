@@ -1,0 +1,159 @@
+apiVersion: "ypipe.com/v2"
+kind: "McpIntegrationBlueprint"
+metadata:
+  name: "augmented-vision-mcp"
+  namespace: "vision"
+spec:
+  displayName: "Augmented Vision MCP (Multi-Layer Sensing & CCTV)"
+  description: "100% local real-time computer vision MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading, people/vehicle tripwire counting, Screen Co-Pilot, CCTV & visual trigger alerts over SSE."
+  source: "https://github.com/realtime-mcp/augmented-vision-mcp"
+  configurationSchema: null
+  mcpConfig:
+    type: "stdio"
+    command: "uv"
+    args:
+      - "run"
+      - "--directory"
+      - "/data/gits/augmented-vision-mcp"
+      - "augmented-vision-mcp"
+    env:
+      STREAM_VIEWER_MODE: "ypipe"
+      PYTHONUNBUFFERED: "1"
+    url: null
+    headers: null
+  disabledTools: null
+  suggestions:
+    - id: "augmented-vision-biometrics"
+      title: "Live Biometrics & Stress HUD"
+      label: "Open webcam or screen feed with contactless heart rate & stress monitoring"
+      action: |
+        Open my video feed with the biometrics layer to monitor heart rate and stress in real time.
+    - id: "augmented-vision-lip-reading"
+      title: "Live Lip Reading + Steered LLM Subtitles"
+      label: "Open video feed with real-time lip reading and steered LLM subtitle decoding"
+      action: |
+        Open my video feed with the lip_reading layer to decode spoken words in real time.
+    - id: "augmented-vision-counter-tripwire"
+      title: "People & Vehicle Counter (+ Drawable Tripwire)"
+      label: "Track people and vehicles with persistent IDs and directional IN/OUT tripwire"
+      action: |
+        Open my video feed with the object_counter layer to count people and vehicles.
+    - id: "augmented-vision-screen-copilot"
+      title: "Live Screen Co-Pilot (Part of Screen)"
+      label: "Watch a cropped Part of Screen region and summarize changes live"
+      action: |
+        Open my video feed with the screen_copilot layer to summarize notable changes and errors.
+    - id: "augmented-vision-hand-alert"
+      title: "Watch For Hand (Instant MediaPipe Hand Alert)"
+      label: "Watch webcam for a raised hand or wave and trigger an instant alert in chat"
+      action: |
+        Open my video feed with the visual_watcher layer watching for a hand and alert me when detected.
+  streamProducers:
+    - id: "augmented-vision-telemetry"
+      description: "Multi-feed additive vision telemetry (biometrics, lip_candidates, object_counts, screen_change, visual_trigger, alerts)."
+      startedByTools:
+        - "open_video_feed"
+        - "add_vision_layer"
+      protocols:
+        - "sse"
+        - "ndjson"
+        - "cloudevents"
+      eventTypes:
+        - "telemetry"
+        - "lip_candidates"
+        - "object_counts"
+        - "screen_change"
+        - "visual_trigger"
+        - "alert"
+        - "session_stopped"
+  applets:
+    - id: "lip-decoder"
+      displayName: "Live Lip-Reading Steered LLM Subtitle Decoder"
+      description: "Multi-instance per-feed Applet consuming lip_candidates over SSE and decoding subtitles via local LLM logit_bias."
+      isolation: "PER_USER"
+      lifecycle: "BROWSER_BOUND"
+      runtime:
+        command: "uv"
+        args:
+          - "run"
+          - "--directory"
+          - "/data/gits/augmented-vision-mcp"
+          - "augmented-vision-lip-applet"
+        env:
+          PYTHONUNBUFFERED: "1"
+        healthPath: "/health"
+        startupTimeoutSeconds: 20
+        idleTtlSeconds: 45
+      ui:
+        slot: "VIDEO_FOOTER"
+        resourceUri: "ui://realtime-vision/lip-subtitles.html"
+        matchTools:
+          - "open_video_feed"
+          - "add_vision_layer"
+        defaultHeightPx: 175
+      smartpipe:
+        enabled: true
+        processPath: "/v1/process"
+      reactive:
+        multiInstance: true
+        bindPath: "/v1/bind-stream"
+        statusPath: "/health"
+        consumes:
+          protocols:
+            - "sse"
+          eventTypes:
+            - "lip_candidates"
+        emits:
+          protocol: "sse"
+          eventTypes:
+            - "subtitle"
+          forwardToEventIngress: false
+      capabilities:
+        sideEffect: "READ_SENSOR"
+        llmAccess: true
+        mcpToolAccess: false
+    - id: "screen-copilot"
+      displayName: "Live Screen Co-Pilot (Change-Triggered Commentary)"
+      description: "Multi-instance per-feed Applet consuming screen_change deltas over SSE and streaming local LLM summaries."
+      isolation: "PER_USER"
+      lifecycle: "BROWSER_BOUND"
+      runtime:
+        command: "uv"
+        args:
+          - "run"
+          - "--directory"
+          - "/data/gits/augmented-vision-mcp"
+          - "augmented-vision-screen-copilot-applet"
+        env:
+          PYTHONUNBUFFERED: "1"
+        healthPath: "/health"
+        startupTimeoutSeconds: 20
+        idleTtlSeconds: 45
+      ui:
+        slot: "VIDEO_FOOTER"
+        resourceUri: "ui://realtime-vision/screen-copilot.html"
+        matchTools:
+          - "open_video_feed"
+          - "add_vision_layer"
+        defaultHeightPx: 165
+      smartpipe:
+        enabled: true
+        processPath: "/v1/process"
+      reactive:
+        multiInstance: true
+        bindPath: "/v1/bind-stream"
+        statusPath: "/health"
+        consumes:
+          protocols:
+            - "sse"
+          eventTypes:
+            - "screen_change"
+        emits:
+          protocol: "sse"
+          eventTypes:
+            - "subtitle"
+          forwardToEventIngress: false
+      capabilities:
+        sideEffect: "READ_SENSOR"
+        llmAccess: true
+        mcpToolAccess: false
