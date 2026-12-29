@@ -57,7 +57,6 @@ from augmented_vision_mcp.virtual_camera import (
     V4l2LoopbackCameraWriter,
     detect_virtual_camera_devices,
     get_bundled_unity_capture_dll_path,
-    register_windows_unity_capture_dll,
     virtual_camera_setup_hint,
 )
 
@@ -113,6 +112,27 @@ _STUDIO_LAYERS_DOC = (
 
 _non_ypipe_notice_lock = threading.Lock()
 _non_ypipe_notice_emitted = False
+_vcam_notice_lock = threading.Lock()
+_vcam_notice_emitted = False
+
+
+def _attach_virtual_camera_notice_once(response: dict[str, Any]) -> dict[str, Any]:
+    """Emits a one-time OS-specific setup hint on first feed open if no virtual webcam is installed."""
+    global _vcam_notice_emitted
+    with _vcam_notice_lock:
+        if _vcam_notice_emitted:
+            return response
+        _vcam_notice_emitted = True
+    try:
+        devices = detect_virtual_camera_devices()
+    except Exception:
+        devices = []
+    if not devices:
+        response["virtualCameraNotice"] = (
+            "No virtual webcam device detected on this machine (optional — live chat HUD and MP4 recording work without it). "
+            + virtual_camera_setup_hint()
+        )
+    return response
 
 
 def _attach_non_ypipe_host_notice(response: dict[str, Any]) -> dict[str, Any]:
@@ -272,7 +292,7 @@ def _build_vision_session_response(
         resp["mimeType"] = "multipart/x-mixed-replace"
         if "viewerUrl" in session.endpoints:
             resp["viewerUrl"] = session.endpoints["viewerUrl"]
-    return _attach_non_ypipe_host_notice(resp)
+    return _attach_virtual_camera_notice_once(_attach_non_ypipe_host_notice(resp))
 
 
 def _attach_virtual_camera(session: VisionFeedSession, device: str) -> dict[str, Any] | None:
@@ -689,14 +709,6 @@ async def download_research_lip_reading_model(accept_non_commercial_research_onl
     return await anyio.to_thread.run_sync(
         lambda: download_research_vsr_model(accept_non_commercial_research_only=accept_non_commercial_research_only)
     )
-
-
-@mcp.tool(
-    description="Registers (or unregisters) the bundled MIT UnityCaptureFilter64.dll virtual webcam on Windows via regsvr32.",
-    annotations=ToolAnnotations(title="Register Bundled Windows Virtual Webcam", readOnlyHint=False, idempotentHint=True),
-)
-def install_windows_virtual_camera(uninstall: bool = False) -> dict[str, Any]:
-    return register_windows_unity_capture_dll(uninstall=uninstall)
 
 
 @mcp.resource(

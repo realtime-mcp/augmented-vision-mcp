@@ -79,7 +79,6 @@ class AugmentedVisionMcpTest(unittest.TestCase):
             "manage_recording",
             "manage_face_profiles",
             "download_research_lip_reading_model",
-            "install_windows_virtual_camera",
         }
         self.assertEqual(tool_names, expected)
         self.assertEqual(len(SUPPORTED_VISION_LAYERS), 11)

@@ -32,46 +32,21 @@ spec:
       label: "Open video feed with real-time ONNX lip reading and live transcript collection"
       action: |
         Open my video feed with the lip_reading layer to collect spoken words in real time.
-    - id: "augmented-vision-counter-tripwire"
-      title: "People & Vehicle Counter (+ Drawable Tripwire)"
-      label: "Track people and vehicles with persistent IDs and directional IN/OUT tripwire"
-      action: |
-        Open my video feed with the object_counter layer to count people and vehicles.
     - id: "augmented-vision-screen-copilot"
       title: "Live Screen Co-Pilot (Part of Screen)"
       label: "Watch a cropped Part of Screen region and summarize changes live"
       action: |
         Open my video feed with the screen_copilot layer to summarize notable changes and errors.
-    - id: "augmented-vision-hand-alert"
-      title: "Watch For Hand (Instant MediaPipe Hand Alert)"
-      label: "Watch webcam for a raised hand or wave and trigger an instant alert in chat"
-      action: |
-        Open my video feed with the visual_watcher layer watching for a hand and alert me when detected.
-    - id: "augmented-vision-3d-avatar-head"
-      title: "3D Stylized Avatar Head Overlay (Chatbot / RPG)"
-      label: "Drive a real-time 3D stylized head overlay with head pose & facial expressions"
-      action: |
-        Open my video feed with the avatar_head layer in face_overlay mode on my webcam.
     - id: "augmented-vision-face-puppet"
       title: "Live Photo Face-Swap Puppeteering"
       label: "Swap your live webcam or cropped screen video onto any portrait photo"
       action: |
         Open my video feed with the face_puppet layer on my webcam feed.
-    - id: "augmented-vision-air-drawing"
-      title: "Live Neon Air-Drawing Whiteboard"
-      label: "Draw glowing neon strokes with 1 index finger, peace sign changes color, hold open palm to erase"
-      action: |
-        Open my video feed with the air_drawing layer on my webcam.
     - id: "augmented-vision-rocket-launcher"
       title: "Gesture Rocket Launcher — Happy 2027 & Confetti (Multi-Person)"
       label: "Multiple people make a closed fist to charge, then pop hand open to shoot rockets that burst into Happy 2027 & confetti"
       action: |
         Open my video feed with the rocket_launcher layer on my webcam.
-    - id: "augmented-vision-privacy-shield"
-      title: "Privacy Auto-Shield (Zero-Leak Face Blur)"
-      label: "Blur faces in real time with temporal coasting and optional Virtual Webcam or MP4 recording"
-      action: |
-        Open my video feed with the privacy_shield layer on my video feed.
   streamProducers:
     - id: "augmented-vision-telemetry"
       description: "Multi-feed additive vision & studio telemetry (biometrics, lip_candidates, object_counts, screen_change, visual_trigger, avatar_pose, alerts)."
