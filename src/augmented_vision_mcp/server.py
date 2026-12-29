@@ -59,13 +59,13 @@ VideoStreamUri = Annotated[
     str,
     Field(
         description=(
-            "Live video stream URI (YPipe browser relay /v1/chat/streams/.../raw.mjpg, "
-            "CCTV RTSP rtsp://..., HTTP MJPEG, or local video file path)."
+            "Consented video resource URI (e.g. '/v1/chat/streams/conversations/.../raw.mjpg', "
+            "CCTV RTSP 'rtsp://...', HTTP MJPEG, or local video file path). Never opens host hardware "
+            "without an explicit consented URI."
         ),
         json_schema_extra={
             "format": "uri",
-            "x-media-stream": "video",
-            "x-media-accept": ["video/x-motion-jpeg", "video/mp4", "video/webm"],
+            "contentMediaType": "video/*",
         },
     ),
 ]
@@ -112,6 +112,7 @@ def _get_feed(feed_id: str | None = None) -> VisionFeedSession | None:
 def _open_video_feed_impl(
     stream_url: str,
     label: str = "",
+    layer: str = "",
     layers: list[str] | None = None,
     layer_configs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -134,20 +135,32 @@ def _open_video_feed_impl(
     if not effective_url:
         return {"status": "error", "error": "stream_url is required when STREAM_VIEWER_MODE is not 'web'."}
 
+    resolved_layers: list[str] = []
+    if layers:
+        for item in layers:
+            norm = str(item or "").strip().lower()
+            if norm in SUPPORTED_VISION_LAYERS and norm not in resolved_layers:
+                resolved_layers.append(norm)
+    if layer and layer.strip():
+        for part in layer.replace(",", " ").split():
+            norm = part.strip().lower()
+            if norm in SUPPORTED_VISION_LAYERS and norm not in resolved_layers:
+                resolved_layers.append(norm)
+    if not resolved_layers:
+        resolved_layers = ["biometrics"]
+
     session = VisionFeedSession(
         feed_id=feed_id,
         stream_url=effective_url,
-        label=(label or "").strip() or (f"CCTV ({effective_url[:24]})" if effective_url.startswith("rtsp://") else "Live Vision Feed"),
+        label=(label or "").strip() or (f"CCTV ({effective_url[:24]})" if effective_url.startswith("rtsp://") else f"Vision ({', '.join(resolved_layers)})"),
         stop_event=stop_evt,
         endpoints=endpoints,
         local_viewer=local_viewer,
     )
 
-    init_layers = layers if layers else ["biometrics"]
     cfgs = layer_configs or {}
-    for lname in init_layers:
-        if str(lname).strip().lower() in SUPPORTED_VISION_LAYERS:
-            session.add_layer(str(lname).strip().lower(), cfgs.get(str(lname).strip().lower()))
+    for lname in resolved_layers:
+        session.add_layer(lname, cfgs.get(lname))
 
     if hub is not None:
         hub.register_monitor(feed_id, "vision_pipeline", effective_url)
@@ -194,11 +207,12 @@ if get_stream_viewer_mode() == "web":
     )
     def open_video_feed(
         stream_url: Annotated[str, Field(default="", description="Optional video stream URI (RTSP/HTTP/file; leave empty for browser webcam).")] = "",
+        layer: Annotated[str, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
     ) -> dict[str, Any]:
-        return _open_video_feed_impl(stream_url=stream_url, label=label, layers=layers, layer_configs=layer_configs)
+        return _open_video_feed_impl(stream_url=stream_url, label=label, layer=layer, layers=layers, layer_configs=layer_configs)
 else:
     @mcp.tool(
         description=(
@@ -211,12 +225,13 @@ else:
     def open_video_feed(
         stream_url: VideoStreamUri,
         cooldown_ms: Annotated[int, Field(default=350, ge=100, le=30000)] = 350,
+        layer: Annotated[str, Field(default="", description="Primary vision layer: biometrics, lip_reading, object_counter, screen_copilot, or visual_watcher.")] = "",
         label: Annotated[str, Field(default="", description="Human-readable feed name (e.g. 'Front Door CCTV', 'Webcam').")] = "",
         layers: Annotated[list[str] | None, Field(default=None, description="Initial additive layers: biometrics, lip_reading, object_counter, screen_copilot, visual_watcher.")] = None,
         layer_configs: Annotated[dict[str, dict[str, Any]] | None, Field(default=None, description="Optional per-layer config dict keyed by layer name.")] = None,
     ) -> dict[str, Any]:
         _ = cooldown_ms
-        return _open_video_feed_impl(stream_url=stream_url, label=label, layers=layers, layer_configs=layer_configs)
+        return _open_video_feed_impl(stream_url=stream_url, label=label, layer=layer, layers=layers, layer_configs=layer_configs)
 
 
 @mcp.tool(
