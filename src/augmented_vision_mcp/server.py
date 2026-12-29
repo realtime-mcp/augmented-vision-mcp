@@ -23,6 +23,11 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from augmented_vision_mcp.face_recognition import (
+    get_face_profile_store,
+    is_face_recognition_enabled,
+    sanitize_profile_namespace,
+)
 from augmented_vision_mcp.face_vector_store import FaceVectorStore
 from augmented_vision_mcp.lip_reading import (
     download_research_vsr_model,
@@ -140,8 +145,12 @@ def _derive_ypipe_stream_endpoints(stream_url: str) -> dict[str, str] | None:
     return {
         "overlayPushUrl": f"{abs_prefix}/overlay",
         "telemetryPushUrl": f"{abs_prefix}/telemetry",
+        "tagsUrl": f"{abs_prefix}/tags",
+        "audioUrl": f"{abs_prefix}/audio.pcm",
         "liveOverlayStreamUri": f"{rel_prefix}/overlay.mjpg",
         "liveTelemetrySseUri": f"{rel_prefix}/events",
+        "liveTagsUri": f"{rel_prefix}/tags",
+        "liveAudioPushUri": f"{rel_prefix}/audio",
         "stopStreamUri": rel_prefix,
     }
 
@@ -212,12 +221,20 @@ def _build_vision_session_response(session: VisionFeedSession, hub: Any) -> dict
         "streamSource": session.stream_url,
         "appletHints": session.applet_hints(hub),
         "privacyNotice": _PRIVACY_RESEARCH_NOTICE,
+        "taggingHint": (
+            "Detected people are auto-assigned stable IDs (P1, P2, ...). Rename any person live in the "
+            "video monitor or via tag_tracked_person / configure_vision_layer."
+        ),
     }
     if out_ep is not None:
         resp["outboundStream"] = out_ep
     if session.endpoints is not None:
         resp["liveOverlayStreamUri"] = session.endpoints["liveOverlayStreamUri"]
         resp["liveTelemetrySseUri"] = session.endpoints["liveTelemetrySseUri"]
+        if "liveTagsUri" in session.endpoints:
+            resp["liveTagsUri"] = session.endpoints["liveTagsUri"]
+        if "liveAudioPushUri" in session.endpoints:
+            resp["liveAudioPushUri"] = session.endpoints["liveAudioPushUri"]
         resp["stopStreamUri"] = session.endpoints["stopStreamUri"]
         resp["mimeType"] = "multipart/x-mixed-replace"
         if "viewerUrl" in session.endpoints:
@@ -544,16 +561,89 @@ async def analyze_video_clip(
 
 # --- On-Premise Vector DB Opt-In Facial Recognition & Cross-Camera Sightings ---
 @mcp.tool(
-    description="Enrolls an opt-in face embedding profile into the local on-premise SQLite Vector DB (tenant-isolated).",
+    description=(
+        "Enrolls an opt-in face embedding profile into the local on-premise SQLite Vector DB (tenant-isolated). "
+        "Pass either an explicit `embedding` vector OR `person_id` (e.g. 'P1') from an active biometrics feed "
+        "(requires ENABLE_FACE_RECOGNITION=true for live camera embedding extraction)."
+    ),
     annotations=ToolAnnotations(title="Enroll Opt-In Face Profile (Vector DB)", readOnlyHint=False, idempotentHint=True),
 )
 def enroll_person_profile(
     name: Annotated[str, Field(description="Display name for the enrolled person.")],
-    embedding: Annotated[list[float], Field(description="Normalized face embedding vector (e.g. 128-D SFace).")],
+    embedding: Annotated[list[float] | None, Field(default=None, description="Optional normalized face embedding vector (e.g. 128-D SFace). Omit when enrolling a live tracked `person_id`.")] = None,
+    person_id: Annotated[str, Field(default="", description="Optional active track ID ('P1', 'P2') or spatial hint ('left', 'right') to enroll directly from a running biometrics feed.")] = "",
+    monitor_id: Annotated[str, Field(default="", description="Optional target feed/monitor ID when enrolling a live track.")] = "",
+    save_baselines: Annotated[bool, Field(default=True, description="Whether to persist calibrated resting BPM, EAR, posture, and voice baselines.")] = True,
     profile_namespace: Annotated[str, Field(default="default", description="Tenant isolation namespace (server-enforced in YPipe).")] = "default",
     metadata: Annotated[dict[str, Any] | None, Field(default=None, description="Optional non-sensitive metadata (role, notes).")] = None,
 ) -> dict[str, Any]:
-    return _vector_store.enroll(namespace=profile_namespace, name=name, embedding=embedding, metadata=metadata)
+    ns = sanitize_profile_namespace(profile_namespace)
+    if embedding is not None and len(embedding) > 0:
+        return _vector_store.enroll(namespace=ns, name=name, embedding=embedding, metadata=metadata)
+
+    # Live-track enrollment path (used by YPipe video HUD "Remember face" checkbox and chat)
+    if not is_face_recognition_enabled():
+        return {
+            "enrolled": False,
+            "status": "face_recognition_disabled",
+            "message": (
+                "Facial recognition is strictly opt-in and currently disabled. "
+                "Set ENABLE_FACE_RECOGNITION=true on the MCP server to enable local SFace profile storage."
+            ),
+        }
+    sess = _get_feed(monitor_id)
+    if sess is None or sess.biometric_tracker is None:
+        return {
+            "enrolled": False,
+            "status": "no_active_biometrics_feed",
+            "message": "Open a video feed with the 'biometrics' layer before enrolling a live person.",
+        }
+    target_key = (person_id or "").strip() or "P1"
+    snap = sess.biometric_tracker.get_track_snapshot_for_enrollment(target_key)
+    if snap is None:
+        return {"enrolled": False, "status": "person_not_found", "requested": target_key}
+
+    import numpy as np
+
+    store = get_face_profile_store()
+    emb = None
+    if snap.get("existing_embedding") is not None:
+        emb = np.asarray(snap["existing_embedding"], dtype=np.float32)
+    elif snap.get("frame_bgr") is not None:
+        emb = store.compute_embedding(snap["frame_bgr"], snap["bbox"], snap["landmarks_5"])
+
+    if emb is None:
+        return {
+            "enrolled": False,
+            "status": "embedding_unavailable",
+            "message": store.load_error or "Could not extract face embedding from the current video frame.",
+        }
+
+    baselines = snap.get("baselines") if save_baselines else {}
+    rec = store.enroll(name=name, embedding=emb, baselines=baselines or {}, namespace=ns)
+    vec_rec = _vector_store.enroll(
+        namespace=ns,
+        name=rec.name,
+        embedding=rec.embedding,
+        baseline=baselines or {},
+        metadata=metadata,
+        profile_id=rec.profile_id,
+    )
+    sess.biometric_tracker.mark_track_enrolled(
+        track_id=snap["track_id"],
+        name=rec.name,
+        profile_id=rec.profile_id,
+        embedding=rec.embedding,
+        confidence=1.0,
+    )
+    sess.person_tags[snap["track_id"]] = rec.name
+    return {
+        "enrolled": True,
+        "status": "ok",
+        "trackId": snap["track_id"],
+        "profile": rec.to_summary_dict(include_embedding=False),
+        **vec_rec,
+    }
 
 
 @mcp.tool(
@@ -564,10 +654,16 @@ def list_enrolled_profiles(
     profile_namespace: Annotated[str, Field(default="default")] = "default",
     include_sightings_for_name: Annotated[str, Field(default="", description="Optional person name to query cross-camera sighting timestamps.")] = "",
 ) -> dict[str, Any]:
-    profiles = _vector_store.list_profiles(profile_namespace)
-    out: dict[str, Any] = {"namespace": profile_namespace, "profiles": profiles, "count": len(profiles)}
+    ns = sanitize_profile_namespace(profile_namespace)
+    profiles = _vector_store.list_profiles(ns)
+    out: dict[str, Any] = {
+        "enabled": is_face_recognition_enabled(),
+        "namespace": ns,
+        "profiles": profiles,
+        "count": len(profiles),
+    }
     if include_sightings_for_name.strip():
-        out["sightings"] = _vector_store.query_sightings(namespace=profile_namespace, name=include_sightings_for_name)
+        out["sightings"] = _vector_store.query_sightings(namespace=ns, name=include_sightings_for_name)
     return out
 
 
@@ -580,7 +676,30 @@ def forget_person_profile(
     name: Annotated[str, Field(default="")] = "",
     profile_namespace: Annotated[str, Field(default="default")] = "default",
 ) -> dict[str, Any]:
-    return _vector_store.forget_profile(namespace=profile_namespace, profile_id=profile_id or None, name=name or None)
+    ns = sanitize_profile_namespace(profile_namespace)
+    key = (profile_id or name or "").strip()
+    if key:
+        try:
+            get_face_profile_store().forget(key, namespace=ns)
+        except Exception:
+            pass
+    return _vector_store.forget_profile(namespace=ns, profile_id=profile_id or None, name=name or None)
+
+
+@mcp.tool(
+    description="Assigns a human-readable display name to a live tracked person (e.g. 'P1', 'left', 'right') on an active biometrics feed.",
+    annotations=ToolAnnotations(title="Tag Tracked Person", readOnlyHint=False, idempotentHint=True),
+)
+def tag_tracked_person(
+    person_id: Annotated[str, Field(description="Track ID ('P1', 'P2') or spatial hint ('left', 'right').")],
+    name: Annotated[str, Field(description="Human-readable name to display on the HUD and telemetry.")],
+    feed_id: Annotated[str, Field(default="", description="Optional target feedId (empty selects latest active feed).")] = "",
+) -> dict[str, Any]:
+    return configure_vision_layer(
+        layer="biometrics",
+        patch={"track_id": person_id, "name": name},
+        feed_id=feed_id,
+    )
 
 
 # --- UI Toolbar RPC Shortcuts & Opt-In Research VSR Model ---

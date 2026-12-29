@@ -1,0 +1,114 @@
+apiVersion: ypipe.com/v2
+kind: KnowledgeModuleRules
+module: realtime-rppg-biometric-stream-monitor
+rules:
+  - id: r_acquire_rppg_heartbeat_from_stream
+    modality: PROCEDURAL
+    priority: 100
+    description: "When evaluating an offline/one-shot cardiac reading where heart_rate_bpm is absent and no live continuous sentinel is active, invoke the OpenCV rPPG one-shot tool."
+    when:
+      none:
+        - { parameter: heart_rate_bpm, op: exists }
+        - { parameter: monitor_mode, op: eq, value: stress_sentinel }
+        - { parameter: monitor_status, op: eq, value: streaming }
+    steps:
+      - id: step_measure_rppg
+        capability: measure_heartbeat_from_video
+        toolHint: analyze_video_clip
+        args:
+          window_ms: 6000
+        outputMapping:
+          heart_rate_bpm: heart_rate_bpm
+          signal_quality: signal_quality
+          lighting_status: lighting_status
+    then:
+      subject: patient
+      predicate: provenance
+      value: rppg_video_stream_acquired
+
+  - id: r_unreliable_optical_signal
+    modality: INFERENCE
+    priority: 95
+    description: "Quarantine heart-rate interpretation when optical SQI < 0.40 or lighting is unusable."
+    when:
+      any:
+        - { parameter: signal_quality, op: lt, value: 0.40 }
+        - { parameter: lighting_status, op: in, value: [too_dark, overexposed_glare] }
+    then:
+      subject: patient
+      predicate: biometric_stream_alert
+      value: unreliable_optical_rppg_signal_check_lighting_and_motion
+
+  - id: r_severe_tachycardia
+    modality: INFERENCE
+    priority: 90
+    when:
+      all:
+        - { parameter: signal_quality, op: gte, value: 0.40 }
+        - { parameter: heart_rate_bpm, op: gte, value: 130.0 }
+    then:
+      subject: patient
+      predicate: cardiac_rhythm_verdict
+      value: severe_resting_tachycardia
+
+  - id: r_severe_tachycardia_alert
+    modality: INFERENCE
+    priority: 89
+    when:
+      all:
+        - { parameter: signal_quality, op: gte, value: 0.40 }
+        - { parameter: heart_rate_bpm, op: gte, value: 130.0 }
+    then:
+      subject: patient
+      predicate: biometric_stream_alert
+      value: tachycardia_threshold_exceeded
+
+  - id: r_moderate_tachycardia
+    modality: INFERENCE
+    priority: 80
+    when:
+      all:
+        - { parameter: signal_quality, op: gte, value: 0.40 }
+        - { parameter: heart_rate_bpm, op: gte, value: 100.0 }
+        - { parameter: heart_rate_bpm, op: lt, value: 130.0 }
+    then:
+      subject: patient
+      predicate: cardiac_rhythm_verdict
+      value: resting_tachycardia
+
+  - id: r_bradycardia
+    modality: INFERENCE
+    priority: 80
+    when:
+      all:
+        - { parameter: signal_quality, op: gte, value: 0.40 }
+        - { parameter: heart_rate_bpm, op: lt, value: 50.0 }
+    then:
+      subject: patient
+      predicate: cardiac_rhythm_verdict
+      value: resting_bradycardia
+
+  - id: r_normal_sinus_rate
+    modality: INFERENCE
+    priority: 70
+    when:
+      all:
+        - { parameter: signal_quality, op: gte, value: 0.40 }
+        - { parameter: heart_rate_bpm, op: gte, value: 50.0 }
+        - { parameter: heart_rate_bpm, op: lt, value: 100.0 }
+    then:
+      subject: patient
+      predicate: cardiac_rhythm_verdict
+      value: normal_resting_heart_rate
+
+  - id: r_reactive_stream_tachycardia_edge
+    modality: REACTIVE
+    priority: 95
+    description: "Fires on discrete rising-edge CloudEvents v1.0 transitions emitted by McpStreamEventIngressService."
+    when:
+      all:
+        - { predicate: event, op: eq, value: heart_rate_rising_edge }
+    then:
+      subject: patient
+      predicate: biometric_stream_alert
+      value: tachycardia_threshold_exceeded

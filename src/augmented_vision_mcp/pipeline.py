@@ -35,6 +35,10 @@ from augmented_vision_mcp.biometric_sentinel import (
     apply_normalized_crop_bgr,
     draw_sentinel_hud_canvas,
 )
+from augmented_vision_mcp.face_recognition import (
+    get_face_profile_store,
+    is_face_recognition_enabled,
+)
 from augmented_vision_mcp.rppg_opencv import (
     _open_opencv_capture,
     extract_background_ref_rgb,
@@ -144,7 +148,13 @@ class VisionFeedSession:
             if lname == "biometrics":
                 if self.biometric_tracker is None:
                     win_s = float(cfg.get("window_s", 10.0))
-                    self.biometric_tracker = MultiPersonSentinelTracker(window_s=win_s, max_people=6)
+                    f_store = get_face_profile_store() if is_face_recognition_enabled() else None
+                    self.biometric_tracker = MultiPersonSentinelTracker(
+                        window_s=win_s,
+                        max_people=6,
+                        face_profile_store=f_store,
+                        profile_namespace=str(cfg.get("profile_namespace") or "default"),
+                    )
                     for tid, tname in self.person_tags.items():
                         self.biometric_tracker.set_tag(tid, tname)
             elif lname == "lip_reading":
@@ -321,11 +331,78 @@ def run_vision_pipeline_session(
     last_telem_wall = 0.0
     last_rppg_eval_wall = 0.0
     last_watcher_ocr_wall = 0.0
+    last_tags_poll_wall = 0.0
+    last_audio_poll_wall = 0.0
     overlay_seq = 0
     last_ts_ms = -1
     no_frame_timeouts = 0
     latest_lip_event: dict[str, Any] | None = None
     latest_t_s = 0.0
+
+    def poll_tags() -> None:
+        if session.endpoints is None or "tagsUrl" not in session.endpoints or session.stop_event.is_set():
+            return
+        try:
+            req = urllib_request.Request(session.endpoints["tagsUrl"], method="GET")
+            with opener.open(req, timeout=0.9) as resp:
+                if resp.status == 410:
+                    session.stop_event.set()
+                    return
+                body = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(body, dict):
+                    return
+                if "cropRegion" in body:
+                    raw_crop = body.get("cropRegion")
+                    with session.lock:
+                        if raw_crop is None:
+                            session.crop_region = None
+                        elif isinstance(raw_crop, dict):
+                            try:
+                                cx = max(0.0, min(0.95, float(raw_crop.get("x", 0.0))))
+                                cy = max(0.0, min(0.95, float(raw_crop.get("y", 0.0))))
+                                cw = max(0.05, min(1.0 - cx, float(raw_crop.get("width", 1.0))))
+                                ch = max(0.05, min(1.0 - cy, float(raw_crop.get("height", 1.0))))
+                                session.crop_region = (
+                                    None if (cx <= 0.001 and cy <= 0.001 and cw >= 0.999 and ch >= 0.999) else (cx, cy, cw, ch)
+                                )
+                            except (TypeError, ValueError):
+                                pass
+                raw_tags = body.get("tags")
+                focus_id = body.get("focusedTrackId")
+                clean_tags = {str(k): str(v) for k, v in (raw_tags or {}).items() if v} if isinstance(raw_tags, dict) else {}
+                if clean_tags:
+                    with session.lock:
+                        session.person_tags.update(clean_tags)
+                if session.biometric_tracker is not None and (clean_tags or focus_id):
+                    session.biometric_tracker.apply_external_tags(clean_tags, str(focus_id) if focus_id else None)
+        except Exception:
+            pass
+
+    def poll_audio_pcm16(cur_t_s: float) -> None:
+        if (
+            session.endpoints is None
+            or "audioUrl" not in session.endpoints
+            or session.biometric_tracker is None
+            or session.stop_event.is_set()
+        ):
+            return
+        try:
+            req = urllib_request.Request(session.endpoints["audioUrl"], method="GET")
+            with opener.open(req, timeout=0.9) as resp:
+                if resp.status == 410:
+                    session.stop_event.set()
+                    return
+                if resp.status == 204:
+                    return
+                raw_pcm = resp.read()
+                if not raw_pcm:
+                    return
+                step = 12800
+                for idx in range(0, len(raw_pcm), step):
+                    if (len(raw_pcm) - idx) >= 3200:
+                        session.biometric_tracker.ingest_audio_pcm16(raw_pcm[idx : idx + step], now_t=cur_t_s)
+        except Exception:
+            pass
 
     def push_telemetry(payload: dict[str, Any]) -> None:
         session.latest_snapshot = payload
@@ -389,6 +466,11 @@ def run_vision_pipeline_session(
             no_frame_timeouts = 0
             last_grab_seq = seq
 
+            now_wall = time.monotonic()
+            if (now_wall - last_tags_poll_wall) >= 0.55:
+                last_tags_poll_wall = now_wall
+                poll_tags()
+
             with session.lock:
                 active = dict(session.layers)
                 crop = session.crop_region
@@ -397,7 +479,6 @@ def run_vision_pipeline_session(
 
             h, w = frame.shape[:2]
             canvas = frame.copy()
-            now_wall = time.monotonic()
             telem_delta: dict[str, Any] = {}
 
             # Shared FaceLandmarker when biometrics or lip_reading is active
@@ -423,10 +504,19 @@ def run_vision_pipeline_session(
                         face_lms_list = [p[0] for p in paired]
                         face_bs_list = [p[1] for p in paired]
 
-            # Layer: biometrics (flat-passband POS+CHROM rPPG, HRV, blinks, gaze, posture & multi-person HUD)
+            # Layer: biometrics (flat-passband POS+CHROM rPPG, HRV, blinks, gaze, posture, voice stress & multi-person HUD)
             if "biometrics" in active:
                 if session.biometric_tracker is None:
-                    session.biometric_tracker = MultiPersonSentinelTracker(window_s=10.0, max_people=6)
+                    f_store = get_face_profile_store() if is_face_recognition_enabled() else None
+                    session.biometric_tracker = MultiPersonSentinelTracker(
+                        window_s=10.0,
+                        max_people=6,
+                        face_profile_store=f_store,
+                    )
+                if (now_wall - last_audio_poll_wall) >= 0.40:
+                    last_audio_poll_wall = now_wall
+                    poll_audio_pcm16(t_s)
+                session.biometric_tracker._latest_frame_bgr = frame
                 observations = [
                     _observation_from_mediapipe_face(
                         frame,
@@ -461,7 +551,8 @@ def run_vision_pipeline_session(
                 telem_delta["participants"] = snap_bio.get("participants") or []
                 telem_delta["participantCount"] = int(snap_bio.get("participantCount") or 0)
                 telem_delta["focusedTrackId"] = snap_bio.get("focusedTrackId")
-                telem_delta["metrics"] = {
+                telem_delta["sessionSummary"] = session.biometric_tracker.build_session_summary(t_s)
+                metrics_out = {
                     k: primary_bio.get(k)
                     for k in (
                         "heart_rate_bpm",
@@ -475,15 +566,25 @@ def run_vision_pipeline_session(
                         "blink_rate_per_min",
                         "perclos_pct",
                         "eye_aspect_ratio",
+                        "yawn_count",
                         "posture_state",
                         "posture_angle_deg",
                         "slouch_duration_min",
                         "gaze_direction",
                         "attention_pct",
+                        "is_speaking",
+                        "speaking_pct",
                         "affect_state",
+                        "distance_status",
+                        "voice_state",
+                        "voice_stress_score",
+                        "voice_pitch_shift_pct",
                     )
                     if k in primary_bio
                 }
+                metrics_out["tracked_people"] = int(snap_bio.get("participantCount") or 0)
+                metrics_out["active_person"] = primary_bio.get("tag") or primary_bio.get("track_id") or "P1"
+                telem_delta["metrics"] = metrics_out
                 if isinstance(primary_bio.get("bpmHistory"), list):
                     telem_delta["bpmHistory"] = primary_bio["bpmHistory"]
                 if isinstance(primary_bio.get("stressHistory"), list):
@@ -492,6 +593,8 @@ def run_vision_pipeline_session(
                     telem_delta["bvpWaveform"] = primary_bio["bvpWaveform"]
                 if isinstance(primary_bio.get("gazeHistory"), list):
                     telem_delta["gazeHistory"] = primary_bio["gazeHistory"]
+                if isinstance(primary_bio.get("voiceHistory"), list):
+                    telem_delta["voiceHistory"] = primary_bio["voiceHistory"]
                 if isinstance(primary_bio.get("eyeHistory"), list):
                     telem_delta["eyeHistory"] = primary_bio["eyeHistory"]
                 if isinstance(primary_bio.get("postureHistory"), list):
@@ -623,16 +726,24 @@ def run_vision_pipeline_session(
 
             if telem_delta.get("visualTrigger") or (now_wall - last_telem_wall) >= 1.0:
                 last_telem_wall = now_wall
+                crop_dict = (
+                    {"x": crop[0], "y": crop[1], "width": crop[2], "height": crop[3]}
+                    if crop is not None
+                    else None
+                )
                 payload = {
                     "monitorId": session.feed_id,
                     "mode": "vision_pipeline",
                     "status": "streaming",
                     "label": session.label,
                     "activeLayers": session.active_layer_names(),
+                    "cropRegion": crop_dict,
                     "outboundStream": stream_hub.endpoints(session.feed_id) if stream_hub else None,
                     "appletHints": session.applet_hints(stream_hub),
                     **telem_delta,
                 }
+                if stream_hub is not None:
+                    stream_hub.publish(session.feed_id, "telemetry", payload)
                 push_telemetry(payload)
     finally:
         lip_summary = session.get_lip_transcript_summary() if session.lip_decoder is not None else None

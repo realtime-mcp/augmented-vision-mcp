@@ -1,0 +1,97 @@
+apiVersion: "ypipe.com/v2"
+kind: "KnowledgeModule"
+metadata:
+  name: "realtime-rppg-biometric-stream-monitor"
+  version: "1.0.0"
+  title: "Real-Time OpenCV rPPG Video Stream Heartbeat & Tachycardia Safety Monitor"
+  description: "Declarative KnowledgeModule orchestrating contactless heart-rate measurement\
+    \ from a live or recorded video stream resource (D2 = object) via an OpenCV rPPG\
+    \ MCP tool (D2 = process), evaluating resting tachycardia, bradycardia, and optical\
+    \ signal quality.\n"
+spec:
+  schemaVersion: 2
+  domains:
+  - "medical/cardiology"
+  - "computing/computer_vision"
+  primarySubject: "patient"
+  triples_file: "realtime-rppg-biometric-stream-monitor.triples.ypipe"
+  rules_file: "realtime-rppg-biometric-stream-monitor.rules.ypipe"
+  requiredResources:
+  - resource: "face_video_stream"
+    description: "Live or recorded face/skin video stream (WebRTC WHEP, RTSP, MJPEG,\
+      \ or video file)."
+    mediaMimeType: "video/*"
+    protocol: "whep"
+    requiresConsent: true
+    windowMs: 6000
+    cooldownMs: 5000
+    hysteresisMargin: 4.0
+  requiredCapabilities:
+  - capability: "measure_heartbeat_from_video"
+    description: "Measure human heart rate in BPM and optical signal quality from\
+      \ a face/skin video stream using OpenCV rPPG."
+    sideEffect: "READ_SENSOR"
+    idempotent: true
+    consumesResourceMimeType: "video/*"
+  parameters:
+    heart_rate_bpm:
+      type: "number"
+      unit: "bpm"
+      dimension: "frequency"
+      rangeArchetype: "quantitative_boundary"
+      description: "Measured heart rate in beats per minute from OpenCV POS rPPG."
+      qualifiers:
+        phase: "intra_event"
+        procedure: "pos_rppg_opencv"
+      synonyms:
+      - "pulse rate"
+      - "heartbeat bpm"
+      - "rppg heart rate"
+      grounding:
+        schemaOrg: "https://schema.org/QuantitativeValue"
+        codes:
+        - "loinc:8867-4"
+    signal_quality:
+      type: "number"
+      rangeArchetype: "ratio_fraction"
+      description: "Optical rPPG signal quality index (SQI) in [0.0, 1.0]."
+      synonyms:
+      - "sqi"
+      - "rppg signal quality"
+      grounding:
+        schemaOrg: "https://schema.org/MedicalSignOrSymptom"
+    lighting_status:
+      type: "string"
+      description: "Ambient video illumination quality reported by OpenCV."
+      enum:
+        optimal:
+          description: "Adequate diffuse skin illumination for chrominance rPPG."
+        too_dark:
+          description: "Insufficient illumination (mean luminance < 38)."
+        overexposed_glare:
+          description: "Clipped specular glare saturating RGB channels."
+      grounding:
+        schemaOrg: "https://schema.org/PropertyValue"
+  outputs:
+    cardiac_rhythm_verdict:
+      type: "string"
+      specializationOf: "verdict"
+      exclusive: true
+      description: "Clinical resting heart-rate classification derived from reliable\
+        \ rPPG observation."
+    biometric_stream_alert:
+      type: "string"
+      specializationOf: "alert"
+      exclusive: false
+      description: "Actionable biometric or optical-quality alert emitted during stream\
+        \ monitoring."
+  suggestions:
+  - label: "Evaluate 142 BPM stream measurement"
+    prompt: "The OpenCV rPPG stream measured heart_rate_bpm 142 bpm with signal_quality\
+      \ 0.91 and optimal lighting."
+  - label: "Evaluate low-light noisy stream"
+    prompt: "The webcam rPPG measurement reported heart_rate_bpm 118 bpm with signal_quality\
+      \ 0.22 and lighting_status too_dark."
+  grounding:
+    schemaOrgTypes:
+    - "https://schema.org/MedicalScholarlyArticle"
