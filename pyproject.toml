@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "augmented-vision-mcp"
 version = "0.2.0"
-description = "100% local real-time computer vision MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading, people/vehicle tripwire counting, Screen Co-Pilot, CCTV & visual trigger alerts over SSE."
+description = "100% local real-time computer vision, analytics & AR video studio MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading, people/vehicle tripwire counting, Screen Co-Pilot, visual trigger alerts, 3D avatar head, face-swap puppeteering, neon air-drawing, gesture rocket launcher, privacy auto-blur, virtual webcam & MP4 recording."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -53,3 +53,7 @@ augmented-vision-screen-copilot-applet = "augmented_vision_mcp.screen_copilot_ap
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/augmented_vision_mcp"]
+include = [
+  "src/augmented_vision_mcp/bin/win64/UnityCaptureFilter64.dll",
+  "src/augmented_vision_mcp/bin/win64/LICENSE-UnityCapture.txt",
+]

@@ -68,7 +68,7 @@ def _create_hand_landmarker(max_hands: int = 2) -> tuple[Any | None, Any | None]
         opts = vision.HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=str(model_path)),
             running_mode=vision.RunningMode.IMAGE,
-            num_hands=max(1, min(4, int(max_hands))),
+            num_hands=max(1, min(8, int(max_hands))),
             min_hand_detection_confidence=0.45,
             min_hand_presence_confidence=0.45,
         )

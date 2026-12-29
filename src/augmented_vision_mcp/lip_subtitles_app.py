@@ -452,8 +452,8 @@ def build_lip_subtitles_mcp_app_html() -> str:
       }).catch(function () {});
     }
     sendRequest("tools/call", {
-      name: "set_lip_reading_vocabulary",
-      arguments: { monitor_id: activeMonitorId || "", words: words }
+      name: "configure_vision_layer",
+      arguments: { layer: "lip_reading", patch: { vocabulary: words }, feed_id: activeMonitorId || "" }
     });
   });
 

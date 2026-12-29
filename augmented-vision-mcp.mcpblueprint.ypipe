@@ -4,8 +4,8 @@ metadata:
   name: "augmented-vision-mcp"
   namespace: "vision"
 spec:
-  displayName: "Augmented Vision MCP (Multi-Layer Sensing & CCTV)"
-  description: "100% local in-memory real-time computer vision research prototype MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading (non-commercial research model opt-in), people/vehicle tripwire counting, Screen Co-Pilot, CCTV & visual trigger alerts over SSE. GDPR Art. 9 & EU AI Act Art. 5(1)(f) compliant."
+  displayName: "Augmented Vision MCP (Multi-Layer Sensing, AR Studio & Virtual Webcam)"
+  description: "100% local in-memory real-time computer vision, analytics & AR video studio research prototype MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading (non-commercial research model opt-in), people/vehicle tripwire counting, Screen Co-Pilot, visual trigger alerts, 3D avatar head, face-swap puppeteering, neon air-drawing, gesture rocket launcher, privacy auto-blur, virtual webcam & MP4 recording. GDPR Art. 9 & EU AI Act Art. 5(1)(f) compliant."
   source: "https://github.com/realtime-mcp/augmented-vision-mcp"
   configurationSchema: null
   mcpConfig:
@@ -47,12 +47,36 @@ spec:
       label: "Watch webcam for a raised hand or wave and trigger an instant alert in chat"
       action: |
         Open my video feed with the visual_watcher layer watching for a hand and alert me when detected.
+    - id: "augmented-vision-3d-avatar-head"
+      title: "3D Stylized Avatar Head Overlay (Chatbot / RPG)"
+      label: "Drive a real-time 3D stylized head overlay with head pose & facial expressions"
+      action: |
+        Open my video feed with the avatar_head layer in face_overlay mode on my webcam.
+    - id: "augmented-vision-face-puppet"
+      title: "Live Photo Face-Swap Puppeteering"
+      label: "Swap your live webcam or cropped screen video onto any portrait photo"
+      action: |
+        Open my video feed with the face_puppet layer on my webcam feed.
+    - id: "augmented-vision-air-drawing"
+      title: "Live Neon Air-Drawing Whiteboard"
+      label: "Draw glowing neon strokes with 1 index finger, peace sign changes color, hold open palm to erase"
+      action: |
+        Open my video feed with the air_drawing layer on my webcam.
+    - id: "augmented-vision-rocket-launcher"
+      title: "Gesture Rocket Launcher — Happy 2027 & Confetti (Multi-Person)"
+      label: "Multiple people make a closed fist to charge, then pop hand open to shoot rockets that burst into Happy 2027 & confetti"
+      action: |
+        Open my video feed with the rocket_launcher layer on my webcam.
+    - id: "augmented-vision-privacy-shield"
+      title: "Privacy Auto-Shield (Zero-Leak Face Blur)"
+      label: "Blur faces in real time with temporal coasting and optional Virtual Webcam or MP4 recording"
+      action: |
+        Open my video feed with the privacy_shield layer on my video feed.
   streamProducers:
     - id: "augmented-vision-telemetry"
-      description: "Multi-feed additive vision telemetry (biometrics, lip_candidates, object_counts, screen_change, visual_trigger, alerts)."
+      description: "Multi-feed additive vision & studio telemetry (biometrics, lip_candidates, object_counts, screen_change, visual_trigger, avatar_pose, alerts)."
       startedByTools:
         - "open_video_feed"
-        - "add_vision_layer"
       protocols:
         - "sse"
         - "ndjson"
@@ -63,6 +87,7 @@ spec:
         - "object_counts"
         - "screen_change"
         - "visual_trigger"
+        - "avatar_pose"
         - "alert"
         - "session_stopped"
   applets:
@@ -87,7 +112,6 @@ spec:
         resourceUri: "ui://realtime-vision/lip-subtitles.html"
         matchTools:
           - "open_video_feed"
-          - "add_vision_layer"
         defaultHeightPx: 175
       smartpipe:
         enabled: true
@@ -131,7 +155,6 @@ spec:
         resourceUri: "ui://realtime-vision/screen-copilot.html"
         matchTools:
           - "open_video_feed"
-          - "add_vision_layer"
         defaultHeightPx: 165
       smartpipe:
         enabled: true

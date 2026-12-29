@@ -62,7 +62,38 @@ class AugmentedVisionMcpTest(unittest.TestCase):
             self.assertEqual(store.query_sightings(namespace="tenant_1", name="Alice"), [])
 
     def test_mcp_server_registers_clean_disjunct_tools(self) -> None:
+        import asyncio
+        from augmented_vision_mcp.pipeline import SUPPORTED_VISION_LAYERS
+
         self.assertEqual(mcp.name, "augmented-vision-mcp")
+        tools = asyncio.run(mcp.list_tools())
+        tool_names = {t.name for t in tools}
+        expected = {
+            "open_video_feed",
+            "configure_vision_layer",
+            "remove_vision_layer",
+            "close_video_feed",
+            "get_feed_snapshot",
+            "list_video_feeds",
+            "analyze_video_clip",
+            "manage_recording",
+            "manage_face_profiles",
+            "download_research_lip_reading_model",
+            "install_windows_virtual_camera",
+        }
+        self.assertEqual(tool_names, expected)
+        self.assertEqual(len(SUPPORTED_VISION_LAYERS), 11)
+
+        # Verify analytics + studio layers compose cleanly on one VisionFeedSession
+        sess = VisionFeedSession(feed_id="feed_combo", stream_url="test://cam", label="Combo")
+        sess.add_layer("biometrics")
+        sess.add_layer("privacy_shield", {"mode": "all_faces"})
+        sess.add_layer("rocket_launcher", {"banner_text": "HAPPY 2027!"})
+        sess.add_layer("avatar_head", {"mode": "face_overlay"})
+        self.assertEqual(
+            set(sess.active_layer_names()),
+            {"biometrics", "privacy_shield", "rocket_launcher", "avatar_head"},
+        )
 
     def test_lip_reading_onnx_direct_transcript_collection_and_removal(self) -> None:
         from augmented_vision_mcp.lip_applet import LipAppletRuntime

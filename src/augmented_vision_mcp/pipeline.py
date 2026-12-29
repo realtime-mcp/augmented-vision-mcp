@@ -18,6 +18,7 @@ import base64
 from dataclasses import dataclass, field
 import json
 import logging
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -26,6 +27,7 @@ from urllib import request as urllib_request
 
 import numpy as np
 
+from augmented_vision_mcp.avatar_head import AvatarHeadLayer, extract_pose_and_blendshapes
 from augmented_vision_mcp.biometric_sentinel import (
     FACE_LANDMARKER_URL,
     LatestFrameGrabber,
@@ -35,6 +37,7 @@ from augmented_vision_mcp.biometric_sentinel import (
     apply_normalized_crop_bgr,
     draw_sentinel_hud_canvas,
 )
+from augmented_vision_mcp.face_puppet import FacePuppetEngine
 from augmented_vision_mcp.face_recognition import (
     get_face_profile_store,
     is_face_recognition_enabled,
@@ -62,7 +65,17 @@ from augmented_vision_mcp.screen_copilot import (
     _draw_copilot_hud,
     compute_structural_change,
 )
+from augmented_vision_mcp.studio_layers import (
+    AirDrawingLayer,
+    Mp4StreamRecorder,
+    PrivacyShieldLayer,
+    RocketLauncherLayer,
+    StyleFilterLayer,
+    apply_mandatory_ai_watermark,
+    get_recording_directory,
+)
 from augmented_vision_mcp.telemetry_stream import TelemetryStreamHub
+from augmented_vision_mcp.virtual_camera import UnityCaptureCameraWriter, V4l2LoopbackCameraWriter
 from augmented_vision_mcp.visual_watcher import (
     VisualWatchRule,
     _create_hand_landmarker,
@@ -75,9 +88,14 @@ from augmented_vision_mcp.visual_watcher import (
 
 logger = logging.getLogger("augmented_vision_mcp.pipeline")
 
-SUPPORTED_VISION_LAYERS: frozenset[str] = frozenset(
+ANALYTICS_LAYERS: frozenset[str] = frozenset(
     {"biometrics", "lip_reading", "object_counter", "screen_copilot", "visual_watcher"}
 )
+STUDIO_LAYERS: frozenset[str] = frozenset(
+    {"avatar_head", "face_puppet", "air_drawing", "rocket_launcher", "privacy_shield", "style_filter"}
+)
+SUPPORTED_VISION_LAYERS: frozenset[str] = ANALYTICS_LAYERS | STUDIO_LAYERS
+WATERMARK_TRIGGERING_LAYERS: frozenset[str] = STUDIO_LAYERS
 
 
 def _create_video_face_landmarker(max_people: int = 4) -> tuple[Any | None, Any | None]:
@@ -93,7 +111,7 @@ def _create_video_face_landmarker(max_people: int = 4) -> tuple[Any | None, Any 
             running_mode=vision.RunningMode.VIDEO,
             num_faces=max(1, min(6, int(max_people))),
             output_face_blendshapes=True,
-            output_facial_transformation_matrixes=False,
+            output_facial_transformation_matrixes=True,
             min_face_detection_confidence=0.35,
             min_face_presence_confidence=0.35,
         )
@@ -114,10 +132,12 @@ class VisionFeedSession:
     crop_region: tuple[float, float, float, float] | None = None
     endpoints: dict[str, str] | None = None
     local_viewer: Any | None = None
+    virtual_cam: V4l2LoopbackCameraWriter | UnityCaptureCameraWriter | None = None
+    recorder: Mp4StreamRecorder | None = None
     writer_epoch: int = 1
     started_at: float = field(default_factory=time.time)
 
-    # Layer runtimes (initialized lazily when layer is added)
+    # Analytics layer runtimes (initialized lazily when layer is added)
     biometric_tracker: MultiPersonSentinelTracker | None = None
     lip_decoder: LipReadingLatticeDecoder | None = None
     committed_lip_utterances: list[dict[str, Any]] = field(default_factory=list)
@@ -132,6 +152,15 @@ class VisionFeedSession:
     copilot_last_emit_wall: float = 0.0
     copilot_events: int = 0
     person_tags: dict[str, str] = field(default_factory=dict)
+
+    # Studio & AR layer runtimes (initialized lazily when layer is added)
+    face_puppet: FacePuppetEngine | None = None
+    avatar_head: AvatarHeadLayer | None = None
+    air_drawing: AirDrawingLayer | None = None
+    rocket_launcher: RocketLauncherLayer | None = None
+    privacy_shield: PrivacyShieldLayer | None = None
+    style_filter: StyleFilterLayer | None = None
+
     latest_snapshot: dict[str, Any] = field(default_factory=dict)
 
     def active_layer_names(self) -> list[str]:
@@ -190,6 +219,30 @@ class VisionFeedSession:
             elif lname == "screen_copilot":
                 self.copilot_prev_gray = None
                 self.copilot_prev_ocr = ""
+            elif lname == "face_puppet":
+                self.face_puppet = FacePuppetEngine(
+                    target_image_path=cfg.get("target_image_path"),
+                    target_image_base64=cfg.get("target_image_base64"),
+                    blend_mode=str(cfg.get("blend_mode") or "seamless"),
+                    region=str(cfg.get("region") or "full_face"),
+                )
+            elif lname == "avatar_head":
+                self.avatar_head = AvatarHeadLayer(cfg)
+            elif lname == "air_drawing":
+                self.air_drawing = AirDrawingLayer(thickness=int(cfg.get("thickness", 5)))
+            elif lname == "rocket_launcher":
+                if self.rocket_launcher is None:
+                    self.rocket_launcher = RocketLauncherLayer(cfg)
+                elif cfg:
+                    self.rocket_launcher.configure(cfg)
+            elif lname == "privacy_shield":
+                self.privacy_shield = PrivacyShieldLayer(
+                    mode=str(cfg.get("mode") or "all_faces"),
+                    coast_s=float(cfg.get("coast_s", 0.55)),
+                    dilation=float(cfg.get("dilation", 0.15)),
+                )
+            elif lname == "style_filter":
+                self.style_filter = StyleFilterLayer(style=str(cfg.get("style") or "comic"))
         return {"feedId": self.feed_id, "layer": lname, "activeLayers": self.active_layer_names(), "config": cfg}
 
     def record_lip_utterance(self, ev: dict[str, Any]) -> None:
@@ -273,7 +326,76 @@ class VisionFeedSession:
                     self.watcher_rule.action_prompt = str(cfg["action_prompt"] or "")
                 if "auto_run_prompt" in cfg:
                     self.watcher_rule.auto_run_prompt = bool(cfg["auto_run_prompt"])
-        return {"feedId": self.feed_id, "layer": lname, "activeLayers": self.active_layer_names(), "cropRegion": self.crop_region}
+            detail: dict[str, Any] = {}
+            if lname == "face_puppet" and self.face_puppet is not None:
+                detail = self.face_puppet.set_target_image(
+                    target_image_path=cfg.get("target_image_path"),
+                    target_image_base64=cfg.get("target_image_base64"),
+                    blend_mode=cfg.get("blend_mode"),
+                    region=cfg.get("region"),
+                )
+            elif lname == "avatar_head" and self.avatar_head is not None:
+                detail = self.avatar_head.configure(cfg)
+            elif lname == "air_drawing" and self.air_drawing is not None:
+                if cfg.get("clear"):
+                    self.air_drawing.clear()
+            elif lname == "rocket_launcher" and self.rocket_launcher is not None:
+                detail = self.rocket_launcher.configure(cfg)
+            elif lname == "privacy_shield" and self.privacy_shield is not None:
+                if cfg.get("mode") in ("all_faces", "except_primary", "pixelate"):
+                    self.privacy_shield.mode = str(cfg["mode"])
+            elif lname == "style_filter" and self.style_filter is not None:
+                if cfg.get("style") in ("comic", "sketch", "cyberpunk"):
+                    self.style_filter.style = str(cfg["style"])
+        out: dict[str, Any] = {
+            "feedId": self.feed_id,
+            "layer": lname,
+            "activeLayers": self.active_layer_names(),
+            "cropRegion": self.crop_region,
+        }
+        if detail:
+            out["detail"] = detail
+        return out
+
+    def start_recording(self, output_path: str | None = None, width: int = 640, height: int = 480) -> dict[str, Any]:
+        with self.lock:
+            if self.recorder is not None and self.recorder.is_recording:
+                return {
+                    "recording": True,
+                    "outputPath": str(self.recorder.output_path),
+                    "recordingDirectory": str(self.recorder.output_path.parent),
+                }
+            if output_path and output_path.strip():
+                candidate = Path(output_path).expanduser()
+                if candidate.is_dir() or str(output_path).endswith(("/", "\\")):
+                    candidate.mkdir(parents=True, exist_ok=True)
+                    dest = candidate / f"{self.feed_id}_{int(time.time())}.mp4"
+                else:
+                    dest = candidate
+            else:
+                dest = get_recording_directory() / f"{self.feed_id}_{int(time.time())}.mp4"
+            audio_url = None
+            if isinstance(self.endpoints, dict):
+                audio_url = self.endpoints.get("audioPullUrl") or self.endpoints.get("audioUrl")
+            rec = Mp4StreamRecorder(dest, width=width, height=height, fps=25, audio_pull_url=audio_url)
+            ok = rec.start()
+            if ok:
+                self.recorder = rec
+            return {
+                "recording": ok,
+                "outputPath": str(dest),
+                "recordingDirectory": str(dest.parent),
+                "audioCaptureEnabled": bool(audio_url),
+                "error": rec._error,
+            }
+
+    def stop_recording(self) -> dict[str, Any]:
+        with self.lock:
+            rec = self.recorder
+            self.recorder = None
+        if rec is None:
+            return {"recording": False, "message": "No active recording on this feed."}
+        return {"recording": False, **rec.stop()}
 
     def applet_hints(self, stream_hub: TelemetryStreamHub | None) -> list[dict[str, Any]]:
         hints: list[dict[str, Any]] = []
@@ -474,6 +596,7 @@ def run_vision_pipeline_session(
             with session.lock:
                 active = dict(session.layers)
                 crop = session.crop_region
+                rec = session.recorder
             if crop is not None:
                 frame = apply_normalized_crop_bgr(frame, crop)
 
@@ -481,11 +604,13 @@ def run_vision_pipeline_session(
             canvas = frame.copy()
             telem_delta: dict[str, Any] = {}
 
-            # Shared FaceLandmarker when biometrics or lip_reading is active
+            # Shared FaceLandmarker when any face-dependent analytics or studio layer is active
             face_lms_list: list[Any] = []
             face_bs_list: list[Any | None] = []
+            first_pose: dict[str, Any] | None = None
             latest_t_s = t_s
-            if "biometrics" in active or "lip_reading" in active:
+            need_face = bool({"biometrics", "lip_reading", "avatar_head", "face_puppet", "privacy_shield"} & set(active.keys()))
+            if need_face:
                 if face_landmarker is None:
                     face_landmarker, face_mp = _create_video_face_landmarker(max_people=4)
                 if face_landmarker is not None and face_mp is not None:
@@ -496,13 +621,65 @@ def run_vision_pipeline_session(
                     res = face_landmarker.detect_for_video(mp_img, ts_ms)
                     if res and res.face_landmarks:
                         raw_bs = list(res.face_blendshapes) if getattr(res, "face_blendshapes", None) else []
+                        raw_mats = (
+                            list(res.facial_transformation_matrixes)
+                            if getattr(res, "facial_transformation_matrixes", None)
+                            else []
+                        )
                         paired = [
-                            (lms, raw_bs[i] if i < len(raw_bs) else None)
+                            (
+                                lms,
+                                raw_bs[i] if i < len(raw_bs) else None,
+                                raw_mats[i] if i < len(raw_mats) else None,
+                            )
                             for i, lms in enumerate(res.face_landmarks)
                         ]
                         paired.sort(key=lambda pair: float(pair[0][1].x))
                         face_lms_list = [p[0] for p in paired]
                         face_bs_list = [p[1] for p in paired]
+                        if "avatar_head" in active and face_lms_list:
+                            first_pose = extract_pose_and_blendshapes(
+                                face_lms_list[0], paired[0][2], face_bs_list[0], w, h
+                            )
+
+            # Studio pixel-manipulation layers (applied before analytics HUDs so HUDs stay crisp)
+            if "style_filter" in active and session.style_filter is not None:
+                canvas = session.style_filter.apply_to_frame(canvas)
+
+            if "privacy_shield" in active and session.privacy_shield is not None:
+                canvas = session.privacy_shield.apply_to_frame(canvas, face_lms_list)
+
+            if "face_puppet" in active and session.face_puppet is not None:
+                canvas, _ = session.face_puppet.apply_to_frame(canvas, face_lms_list)
+
+            avatar_telem: dict[str, Any] | None = None
+            if "avatar_head" in active and session.avatar_head is not None:
+                canvas, avatar_telem = session.avatar_head.render_on_frame(canvas, first_pose)
+                if avatar_telem and stream_hub is not None:
+                    stream_hub.publish(session.feed_id, "avatar_pose", avatar_telem)
+
+            # Shared HandLandmarker for air_drawing / rocket_launcher (and visual_watcher hand queries)
+            need_studio_hands = bool({"air_drawing", "rocket_launcher"} & set(active.keys()))
+            studio_hand_lms: list[Any] = []
+            if need_studio_hands:
+                if hand_landmarker is None:
+                    hand_landmarker, hand_mp = _create_hand_landmarker(max_hands=8)
+                if hand_landmarker is not None and hand_mp is not None:
+                    rgb_h = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    hres = hand_landmarker.detect(hand_mp.Image(image_format=hand_mp.ImageFormat.SRGB, data=rgb_h))
+                    if hres and hres.hand_landmarks:
+                        studio_hand_lms = list(hres.hand_landmarks)
+
+            if "air_drawing" in active and session.air_drawing is not None:
+                canvas = session.air_drawing.update_and_render(canvas, studio_hand_lms)
+
+            if "rocket_launcher" in active and session.rocket_launcher is not None:
+                canvas = session.rocket_launcher.update_and_render(
+                    canvas,
+                    studio_hand_lms,
+                    hud_y=42 if "air_drawing" in active else 10,
+                )
+                telem_delta["rocketLauncher"] = session.rocket_launcher.status_dict()
 
             # Layer: biometrics (flat-passband POS+CHROM rPPG, HRV, blinks, gaze, posture, voice stress & multi-person HUD)
             if "biometrics" in active:
@@ -717,10 +894,20 @@ def run_vision_pipeline_session(
                     telem_delta["visualTrigger"] = trig
                 canvas = _draw_watcher_hud(canvas, rule, m_dets, session.watcher_streak, session.watcher_triggers_fired, reason)
 
+            # Stamp YPipe.com AI-Augmented watermark whenever any Studio/AR layer or MP4 recording is active
+            if (WATERMARK_TRIGGERING_LAYERS & set(active.keys())) or (rec is not None and rec.is_recording):
+                canvas = apply_mandatory_ai_watermark(canvas, "YPipe.com • Local AI Augmented")
+
+            if session.virtual_cam is not None and session.virtual_cam.is_active:
+                session.virtual_cam.write(canvas)
+
+            if rec is not None and rec.is_recording:
+                rec.write(canvas)
+
             if (now_wall - last_overlay_wall) >= overlay_s:
                 last_overlay_wall = now_wall
                 overlay_seq += 1
-                ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                ok_enc, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
                 if ok_enc:
                     push_overlay(buf.tobytes(), overlay_seq)
 
@@ -738,6 +925,7 @@ def run_vision_pipeline_session(
                     "label": session.label,
                     "activeLayers": session.active_layer_names(),
                     "cropRegion": crop_dict,
+                    "recordingActive": bool(rec is not None and rec.is_recording),
                     "outboundStream": stream_hub.endpoints(session.feed_id) if stream_hub else None,
                     "appletHints": session.applet_hints(stream_hub),
                     **telem_delta,
@@ -780,6 +968,10 @@ def run_vision_pipeline_session(
                 pass
         session.stop_event.set()
         grabber.close_and_release()
+        if session.recorder is not None:
+            session.recorder.stop()
+        if session.virtual_cam is not None:
+            session.virtual_cam.stop()
         if face_landmarker is not None:
             try:
                 face_landmarker.close()
