@@ -503,6 +503,13 @@ def _build_viewer_html(
         <span id="stressBadge" class="badge">WAITING FOR SOURCE</span>
       </div>
     </div>
+    <div id="ypipeBanner" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;background:rgba(6,182,212,0.12);border-bottom:1px solid rgba(6,182,212,0.28);font-size:12px;">
+      <span><strong>Standalone MCP Fallback Viewer</strong> &mdash; Works best in <strong>YPipe</strong> with inline chat video HUD, drag-to-crop Part of Screen, live Applets &amp; reactive automations.</span>
+      <span style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap;">
+        <a href="https://ypipe.com" target="_blank" rel="noopener noreferrer" style="color:#22d3ee;font-weight:600;text-decoration:none;">Download YPipe &rarr;</a>
+        <button type="button" onclick="document.getElementById('ypipeBanner').style.display='none'" style="background:transparent;border:none;color:#94a3b8;cursor:pointer;font-size:14px;padding:0 4px;" title="Dismiss">&times;</button>
+      </span>
+    </div>
     <div class="notice">
       <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
         <input id="legalChk" type="checkbox" style="margin-top:3px;" />
