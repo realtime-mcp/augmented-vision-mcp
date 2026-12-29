@@ -1,4 +1,4 @@
-"""3D Stylized Avatar Head Layer (`avatar_head`) for realtime-vision-studio-mcp (Apache-2.0).
+"""3D Stylized Avatar Head Layer (`avatar_head`) for realtime-vision-studio-mcp (AGPL-3.0-only).
 
 AMD Ryzen CPU/APU-friendly (zero CUDA required) real-time 3D stylized head overlay:
 - Driven by MediaPipe FaceLandmarker 4x4 facial transformation matrix (position, yaw/pitch/roll,

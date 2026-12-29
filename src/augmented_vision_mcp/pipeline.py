@@ -1,4 +1,4 @@
-"""Additive-Layer Multi-Feed VideoSessionPipeline for augmented-vision-mcp (Apache-2.0).
+"""Additive-Layer Multi-Feed VideoSessionPipeline for augmented-vision-mcp (AGPL-3.0-only).
 
 Decodes each video feed (Webcam, Screen, Part of Screen, CCTV RTSP, or video file) **once**
 per frame, shares MediaPipe/detector perception across all active layers, composites one

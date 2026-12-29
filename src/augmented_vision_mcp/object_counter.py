@@ -1,4 +1,4 @@
-"""Real-Time People & Vehicle Counter with Pure-NumPy ByteTrack & Drawable Tripwire (Apache-2.0).
+"""Real-Time People & Vehicle Counter with Pure-NumPy ByteTrack & Drawable Tripwire (AGPL-3.0-only).
 
 Supports two CPU-friendly detection tiers:
 1. Optional Apache-2.0 ONNX Detector (YOLOX-Nano / YOLOX-S COCO-80 via `onnxruntime`):

@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "100% local real-time computer vision, analytics & AR video studio MCP server (OpenCV + MediaPipe) for YPipe, Claude & Cursor: contactless rPPG heart rate & stress HUD, live silent lip reading, people/vehicle tripwire counting, Screen Co-Pilot, visual trigger alerts, 3D avatar head, face-swap puppeteering, neon air-drawing, gesture rocket launcher, privacy auto-blur, virtual webcam & MP4 recording."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = { text = "AGPL-3.0-only" }
 authors = [
   { name = "YPipe / realtime-mcp Team" }
 ]

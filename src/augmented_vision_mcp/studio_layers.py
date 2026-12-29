@@ -1,4 +1,4 @@
-"""Studio Layers: Air-Drawing, Privacy Auto-Shield, Style Filters, Mandatory Watermark & MP4 Recorder (Apache-2.0)."""
+"""Studio Layers: Air-Drawing, Privacy Auto-Shield, Style Filters, Mandatory Watermark & MP4 Recorder (AGPL-3.0-only)."""
 
 from __future__ import annotations
 

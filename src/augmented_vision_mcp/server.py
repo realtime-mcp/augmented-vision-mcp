@@ -1,4 +1,4 @@
-"""augmented-vision-mcp — 100% Local Real-Time Computer Vision, Analytics & AR Video Studio MCP Server (Apache-2.0).
+"""augmented-vision-mcp — 100% Local Real-Time Computer Vision, Analytics & AR Video Studio MCP Server (AGPL-3.0-only).
 
 Unified additive-layer MCP server for YPipe, Claude Desktop & Cursor:
 - Multi-feed support (Webcam, Screen, Part of Screen, CCTV RTSP, Video File)

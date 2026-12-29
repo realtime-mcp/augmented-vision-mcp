@@ -2,7 +2,7 @@
 
 Architecture (strictly vision-only; language rescoring happens in the Applet -> LLM):
 - Extracts normalized mouth geometry & an aligned 88x88 grayscale mouth ROI per
-  tracked speaker using MediaPipe FaceLandmarker lip contours (Apache-2.0).
+  tracked speaker using MediaPipe FaceLandmarker lip contours (AGPL-3.0-only).
 - Tier 1 (Built-in, zero extra weights): Classifies temporal lip geometry into a
   12-viseme stream, runs lip-motion VAD segmentation, and beam-matches each
   speech slot against a configurable vocabulary/lexicon to produce a timestamped

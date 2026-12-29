@@ -1,4 +1,4 @@
-"""On-Premise SQLite Vector Database for Opt-In Facial Recognition & Cross-Camera Re-ID (Apache-2.0).
+"""On-Premise SQLite Vector Database for Opt-In Facial Recognition & Cross-Camera Re-ID (AGPL-3.0-only).
 
 Stores normalized 128-D (SFace) or geometric face embeddings per tenant `profile_namespace`
 with sub-millisecond vectorized NumPy cosine similarity search, cross-camera CCTV sighting
